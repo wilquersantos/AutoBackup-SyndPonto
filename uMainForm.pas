@@ -1,0 +1,1750 @@
+﻿unit uMainForm;
+
+{
+  AutoBackup — Interface limpa e direta de Backup e Restauração (VCL 100% por código).
+  - Apenas 2 abas: Backup e Restauração.
+  - Sem exibição de informações técnicas de Firebird, Agendador do Windows ou Unidade Interna/Externa.
+}
+
+interface
+
+uses
+  Winapi.Windows,
+  Winapi.Messages,
+  Winapi.ShellAPI,
+  System.SysUtils,
+  System.Classes,
+  System.UITypes,
+  System.IOUtils,
+  System.Generics.Collections,
+  Vcl.Graphics,
+  Vcl.Controls,
+  Vcl.Forms,
+  Vcl.StdCtrls,
+  Vcl.ExtCtrls,
+  Vcl.Dialogs,
+  Vcl.FileCtrl,
+  uConfig;
+
+const
+  // Paleta moderna (formato BGR Delphi: $00BBGGRR)
+  CLR_BRAND_DARK   = $00683C15; // #153C68
+  CLR_BRAND        = $00B26C25; // #256CB2
+  CLR_BRAND_HOVER  = $0094561D; // #1D5694
+  CLR_BRAND_SOFT   = $00FBF3EA; // #EAF3FB
+  CLR_BG           = $00F5F2EE; // #EEF2F5
+  CLR_CARD         = $00FFFFFF; // #FFFFFF
+  CLR_BORDER       = $00E0D8D0; // #D0D8E0
+  CLR_TEXT         = $002D221B; // #1B222D
+  CLR_MUTED        = $007C6D62; // #626D7C
+  CLR_GREEN        = $0042962E; // #2E9642
+  CLR_GREEN_HOVER  = $00347A23; // #237A34
+  CLR_RED          = $003A3AD1; // #D13A3A
+  CLR_AMBER        = $00167BD1; // #D17B16
+  CLR_AMBER_HOVER  = $001062A8; // #A86210
+  CLR_NEUTRAL_BG   = $00F1ECE8; // #E8ECF1
+  CLR_NEUTRAL_HOV  = $00E3DCD5; // #D5DCE3
+  CLR_DISABLED_BG  = $00F4F1EE; // #EEF1F4
+  CLR_DISABLED_FG  = $00B2A89E; // #9EA8B2
+
+  DAY_NAMES: array[0..6] of string = (
+    'Domingo', 'Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado'
+  );
+  DAY_XML_TAGS: array[0..6] of string = (
+    '<Sunday />', '<Monday />', '<Tuesday />', '<Wednesday />',
+    '<Thursday />', '<Friday />', '<Saturday />'
+  );
+
+type
+  TUiButton = class(TCustomControl)
+  private
+    FHover: Boolean;
+    FPressed: Boolean;
+    FBaseColor: TColor;
+    FHoverColor: TColor;
+    FBorderColor: TColor;
+    FTextColor: TColor;
+    FRadius: Integer;
+    FIsTab: Boolean;
+    FActiveTab: Boolean;
+    FOnClick: TNotifyEvent;
+    procedure CMMouseEnter(var Msg: TMessage); message CM_MOUSEENTER;
+    procedure CMMouseLeave(var Msg: TMessage); message CM_MOUSELEAVE;
+    procedure CMTextChanged(var Msg: TMessage); message CM_TEXTCHANGED;
+    procedure SetActiveTab(AValue: Boolean);
+  protected
+    procedure Paint; override;
+    procedure MouseDown(Button: TMouseButton; Shift: TShiftState; X, Y: Integer); override;
+    procedure MouseUp(Button: TMouseButton; Shift: TShiftState; X, Y: Integer); override;
+    procedure SetEnabled(Value: Boolean); override;
+  public
+    constructor CreateStyled(
+      AOwner: TComponent;
+      AParent: TWinControl;
+      ALeft, ATop, AWidth, AHeight: Integer;
+      const ACaption: string;
+      ABaseColor, AHoverColor, ATextColor, ABorderColor: TColor;
+      ATag: Integer = 0
+    );
+    constructor CreateTab(
+      AOwner: TComponent;
+      AParent: TWinControl;
+      ALeft, AWidth: Integer;
+      const ACaption: string;
+      ATag: Integer
+    );
+    property ActiveTab: Boolean read FActiveTab write SetActiveTab;
+    property OnClick: TNotifyEvent read FOnClick write FOnClick;
+    property Caption;
+  end;
+
+  TCardPanel = class(TCustomControl)
+  private
+    FAccentColor: TColor;
+    FBorderColor: TColor;
+    FHasAccent: Boolean;
+    procedure SetAccentColor(AValue: TColor);
+  protected
+    procedure Paint; override;
+  public
+    constructor CreateCard(
+      AOwner: TComponent;
+      AParent: TWinControl;
+      ALeft, ATop, AWidth, AHeight: Integer;
+      AHasAccent: Boolean = False
+    );
+    property AccentColor: TColor read FAccentColor write SetAccentColor;
+  end;
+
+  TMainForm = class(TForm)
+  private
+    FCfg: TAppConfig;
+    FBusy: Boolean;
+    FActivePageIdx: Integer;
+
+    // Navegação (apenas 2 abas: Backup e Restauração)
+    FTabButtons: array[0..1] of TUiButton;
+    FPages: array[0..1] of TPanel;
+
+    // Aba Backup
+    FCardBkpSvc: TCardPanel;
+    FLedBkpSvc: TShape;
+    FLblBkpSvcState: TLabel;
+    FBtnStartService: TUiButton;
+    FBtnStopService: TUiButton;
+
+    FLblFoldersInfo: TLabel;
+    FEdtDestPath: TEdit;
+    FCmbVolume: TComboBox;
+    FEdtInitDelay: TEdit;
+    FEdtRetention: TEdit;
+    FEdtGbakPath: TEdit;
+    FDayChecks: array[0..6] of TCheckBox;
+    FTimeChecks: array[0..23] of TCheckBox;
+    FBtnRefresh: TUiButton;
+    FBtnRunBackup: TUiButton;
+
+    // Aba Restauração
+    FEdtRestoreSrc: TEdit;
+    FBtnValidateRestore: TUiButton;
+    FBtnRunRestore: TUiButton;
+
+    // Barra de status
+    FStatusDot: TShape;
+    FLblStatus: TLabel;
+
+    procedure BuildUi;
+    procedure BuildHeader;
+    procedure BuildNavBar;
+    procedure BuildStatusBar;
+    procedure BuildBackupTab;
+    procedure BuildRestoreTab;
+    procedure SwitchPage(AIndex: Integer);
+    procedure PopulateFromConfig;
+    procedure ReadControlsToConfig(out ACfg: TAppConfig);
+    function ValidatePaths(AAskSelectIfEmpty: Boolean): Boolean;
+    function ValidateSelections: Boolean;
+    function EnsureDbCredentials(out ADbUser, ADbPass: string): Boolean;
+    procedure UpdateStatus(const AText: string; AColor: TColor);
+    procedure ToggleScheduleControls(AEnabled: Boolean);
+    procedure CheckServiceStatus;
+
+    procedure OnTabClick(Sender: TObject);
+    procedure OnFormKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
+    procedure OnFormShow(Sender: TObject);
+    procedure OnRefreshClick(Sender: TObject);
+    procedure OnDestExit(Sender: TObject);
+    procedure OnBrowseDest(Sender: TObject);
+    procedure OnBrowseGbak(Sender: TObject);
+    procedure OnBrowseRestoreSrc(Sender: TObject);
+    procedure OnValidateRestoreSrc(Sender: TObject);
+    procedure OnStartService(Sender: TObject);
+    procedure OnStopService(Sender: TObject);
+    procedure OnRunManualBackup(Sender: TObject);
+    procedure OnRunManualRestore(Sender: TObject);
+  protected
+    procedure CreateParams(var Params: TCreateParams); override;
+  public
+    constructor Create(AOwner: TComponent); override;
+    constructor CreateMain;
+  end;
+
+implementation
+
+uses
+  uLogger,
+  uMutex,
+  uSecrets,
+  uVolumeHelper,
+  uBackupEngine,
+  uTaskScheduler,
+  uLoginForm;
+
+type
+  TCanvasParentAccess = class(TControl);
+
+  TStyledDialogKind = (sdkSuccess, sdkInfo, sdkWarning, sdkError);
+
+  TStyledDialogHelper = class
+  private
+    FDialog: TForm;
+    FTargetFile: string;
+    procedure OnOkClick(Sender: TObject);
+    procedure OnOpenFolderClick(Sender: TObject);
+    procedure OnDlgKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
+  public
+    class procedure Show(
+      AOwner: TComponent;
+      AKind: TStyledDialogKind;
+      const ATitle, ASubtitle, ABody: string
+    );
+  end;
+
+{ TUiButton }
+
+constructor TUiButton.CreateStyled(
+  AOwner: TComponent;
+  AParent: TWinControl;
+  ALeft, ATop, AWidth, AHeight: Integer;
+  const ACaption: string;
+  ABaseColor, AHoverColor, ATextColor, ABorderColor: TColor;
+  ATag: Integer
+);
+begin
+  inherited Create(AOwner);
+  Parent := AParent;
+  Left := ALeft;
+  Top := ATop;
+  Width := AWidth;
+  Height := AHeight;
+  Caption := ACaption;
+  Tag := ATag;
+  FBaseColor := ABaseColor;
+  FHoverColor := AHoverColor;
+  FTextColor := ATextColor;
+  FBorderColor := ABorderColor;
+  FRadius := 6;
+  FIsTab := False;
+  FActiveTab := False;
+  DoubleBuffered := True;
+  Cursor := crHandPoint;
+  Font.Name := 'Segoe UI';
+  Font.Size := 9;
+  Font.Style := [fsBold];
+end;
+
+constructor TUiButton.CreateTab(
+  AOwner: TComponent;
+  AParent: TWinControl;
+  ALeft, AWidth: Integer;
+  const ACaption: string;
+  ATag: Integer
+);
+begin
+  inherited Create(AOwner);
+  Parent := AParent;
+  Left := ALeft;
+  Top := 0;
+  Width := AWidth;
+  Height := AParent.Height - 1;
+  Caption := ACaption;
+  Tag := ATag;
+  FIsTab := True;
+  FActiveTab := False;
+  FBaseColor := clWhite;
+  FHoverColor := CLR_BRAND_SOFT;
+  FTextColor := CLR_MUTED;
+  FBorderColor := clNone;
+  FRadius := 0;
+  DoubleBuffered := True;
+  Cursor := crHandPoint;
+  Font.Name := 'Segoe UI';
+  Font.Size := 9;
+  Font.Style := [fsBold];
+end;
+
+procedure TUiButton.SetActiveTab(AValue: Boolean);
+begin
+  if FActiveTab <> AValue then
+  begin
+    FActiveTab := AValue;
+    Invalidate;
+  end;
+end;
+
+procedure TUiButton.SetEnabled(Value: Boolean);
+begin
+  inherited SetEnabled(Value);
+  if Value then
+    Cursor := crHandPoint
+  else
+  begin
+    Cursor := crDefault;
+    FHover := False;
+    FPressed := False;
+  end;
+  Invalidate;
+end;
+
+procedure TUiButton.CMMouseEnter(var Msg: TMessage);
+begin
+  inherited;
+  if Enabled then
+  begin
+    FHover := True;
+    Invalidate;
+  end;
+end;
+
+procedure TUiButton.CMMouseLeave(var Msg: TMessage);
+begin
+  inherited;
+  FHover := False;
+  FPressed := False;
+  Invalidate;
+end;
+
+procedure TUiButton.CMTextChanged(var Msg: TMessage);
+begin
+  inherited;
+  Invalidate;
+end;
+
+procedure TUiButton.MouseDown(Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
+begin
+  inherited;
+  if Enabled and (Button = mbLeft) then
+  begin
+    FPressed := True;
+    Invalidate;
+  end;
+end;
+
+procedure TUiButton.MouseUp(Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
+var
+  WasPressed: Boolean;
+begin
+  inherited;
+  WasPressed := FPressed;
+  FPressed := False;
+  Invalidate;
+  if Enabled and WasPressed and (Button = mbLeft) and PtInRect(ClientRect, Point(X, Y)) then
+    if Assigned(FOnClick) then
+      FOnClick(Self);
+end;
+
+procedure TUiButton.Paint;
+var
+  R: TRect;
+  Bg, Fg: TColor;
+  Txt: string;
+begin
+  R := ClientRect;
+  Canvas.Font.Assign(Font);
+
+  if FIsTab then
+  begin
+    if FActiveTab then
+    begin
+      Bg := CLR_BRAND_SOFT;
+      Fg := CLR_BRAND;
+    end
+    else if FHover then
+    begin
+      Bg := $00F7F4F1;
+      Fg := CLR_TEXT;
+    end
+    else
+    begin
+      Bg := clWhite;
+      Fg := CLR_MUTED;
+    end;
+
+    Canvas.Brush.Style := bsSolid;
+    Canvas.Brush.Color := Bg;
+    Canvas.FillRect(R);
+
+    if FActiveTab then
+    begin
+      Canvas.Brush.Color := CLR_BRAND;
+      Canvas.FillRect(Rect(0, Height - 3, Width, Height));
+    end;
+
+    Canvas.Font.Color := Fg;
+    Canvas.Brush.Style := bsClear;
+    Txt := Caption;
+    DrawTextW(Canvas.Handle, PWideChar(Txt), Length(Txt), R, DT_CENTER or DT_VCENTER or DT_SINGLELINE);
+    Exit;
+  end;
+
+  if Parent <> nil then
+    Canvas.Brush.Color := TCanvasParentAccess(Parent).Color
+  else
+    Canvas.Brush.Color := clWhite;
+  Canvas.Brush.Style := bsSolid;
+  Canvas.FillRect(R);
+
+  if not Enabled then
+  begin
+    Bg := CLR_DISABLED_BG;
+    Fg := CLR_DISABLED_FG;
+    Canvas.Pen.Color := CLR_BORDER;
+  end
+  else
+  begin
+    if FPressed or FHover then
+      Bg := FHoverColor
+    else
+      Bg := FBaseColor;
+    Fg := FTextColor;
+    if FBorderColor = clNone then
+      Canvas.Pen.Color := Bg
+    else
+      Canvas.Pen.Color := FBorderColor;
+  end;
+
+  Canvas.Brush.Color := Bg;
+  Canvas.Pen.Width := 1;
+  Canvas.RoundRect(0, 0, Width, Height, FRadius, FRadius);
+
+  Canvas.Font.Color := Fg;
+  Canvas.Brush.Style := bsClear;
+  Txt := Caption;
+  DrawTextW(Canvas.Handle, PWideChar(Txt), Length(Txt), R, DT_CENTER or DT_VCENTER or DT_SINGLELINE);
+end;
+
+{ TCardPanel }
+
+constructor TCardPanel.CreateCard(
+  AOwner: TComponent;
+  AParent: TWinControl;
+  ALeft, ATop, AWidth, AHeight: Integer;
+  AHasAccent: Boolean
+);
+begin
+  inherited Create(AOwner);
+  Parent := AParent;
+  Left := ALeft;
+  Top := ATop;
+  Width := AWidth;
+  Height := AHeight;
+  Color := CLR_CARD;
+  FBorderColor := CLR_BORDER;
+  FAccentColor := $00B5ABA2;
+  FHasAccent := AHasAccent;
+  DoubleBuffered := True;
+end;
+
+procedure TCardPanel.SetAccentColor(AValue: TColor);
+begin
+  if FAccentColor <> AValue then
+  begin
+    FAccentColor := AValue;
+    Invalidate;
+  end;
+end;
+
+procedure TCardPanel.Paint;
+begin
+  Canvas.Brush.Style := bsSolid;
+  Canvas.Brush.Color := CLR_BG;
+  Canvas.FillRect(ClientRect);
+
+  Canvas.Brush.Color := Color;
+  Canvas.Pen.Color := FBorderColor;
+  Canvas.Pen.Width := 1;
+  Canvas.RoundRect(0, 0, Width, Height, 8, 8);
+
+  if FHasAccent then
+  begin
+    Canvas.Brush.Color := FAccentColor;
+    Canvas.Pen.Color := FAccentColor;
+    Canvas.RoundRect(0, 0, 7, Height, 6, 6);
+    Canvas.FillRect(Rect(3, 1, 6, Height - 1));
+  end;
+end;
+
+{ Helpers }
+
+function VolumeCodeToIndex(const ACode: string): Integer;
+var
+  S: string;
+begin
+  S := UpperCase(Trim(ACode));
+  if S = '20' then Exit(1);
+  if S = '10' then Exit(2);
+  if S = '5' then Exit(3);
+  if S = '1' then Exit(4);
+  Result := 0;
+end;
+
+function IndexToVolumeCode(AIdx: Integer): string;
+begin
+  case AIdx of
+    1: Result := '20';
+    2: Result := '10';
+    3: Result := '5';
+    4: Result := '1';
+  else
+    Result := 'UNICO';
+  end;
+end;
+
+function CreateLed(AParent: TWinControl; ALeft, ATop, ASize: Integer): TShape;
+begin
+  Result := TShape.Create(AParent);
+  Result.Parent := AParent;
+  Result.Shape := stCircle;
+  Result.Left := ALeft;
+  Result.Top := ATop;
+  Result.Width := ASize;
+  Result.Height := ASize;
+  Result.Pen.Color := clWhite;
+  Result.Pen.Width := 1;
+  Result.Brush.Color := $00B5ABA2;
+end;
+
+function MakeLabel(
+  AParent: TWinControl;
+  ALeft, ATop, AWidth, AHeight: Integer;
+  const ACaption: string;
+  ASize: Integer = 9;
+  ABold: Boolean = False;
+  AColor: TColor = CLR_TEXT
+): TLabel;
+begin
+  Result := TLabel.Create(AParent);
+  Result.Parent := AParent;
+  Result.Left := ALeft;
+  Result.Top := ATop;
+  Result.AutoSize := False;
+  Result.Width := AWidth;
+  Result.Height := AHeight;
+  Result.Layout := tlCenter;
+  Result.Font.Name := 'Segoe UI';
+  Result.Font.Size := ASize;
+  Result.Font.Color := AColor;
+  if ABold then
+    Result.Font.Style := [fsBold];
+  Result.Caption := ACaption;
+end;
+
+procedure TStyledDialogHelper.OnOkClick(Sender: TObject);
+begin
+  if FDialog <> nil then
+    FDialog.ModalResult := mrOk;
+end;
+
+procedure TStyledDialogHelper.OnOpenFolderClick(Sender: TObject);
+begin
+  if (FTargetFile <> '') and TFile.Exists(FTargetFile) then
+    ShellExecuteW(0, 'open', 'explorer.exe', PWideChar('/select,"' + FTargetFile + '"'), nil, SW_SHOWNORMAL)
+  else if (FTargetFile <> '') and TDirectory.Exists(ExtractFileDir(FTargetFile)) then
+    ShellExecuteW(0, 'open', PWideChar(ExtractFileDir(FTargetFile)), nil, nil, SW_SHOWNORMAL);
+end;
+
+procedure TStyledDialogHelper.OnDlgKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
+begin
+  if (Key = VK_ESCAPE) or (Key = VK_RETURN) then
+  begin
+    Key := 0;
+    FDialog.ModalResult := mrOk;
+  end;
+end;
+
+class procedure TStyledDialogHelper.Show(
+  AOwner: TComponent;
+  AKind: TStyledDialogKind;
+  const ATitle, ASubtitle, ABody: string
+);
+const
+  DLG_W = 540;
+  BODY_LEFT = 20;
+  BODY_W = DLG_W - 40;
+  CLR_GREEN_BG = $00ECF7EE;
+  CLR_AMBER_BG = $00E8F4FE;
+  CLR_RED_BG   = $00EFEFFD;
+var
+  Helper: TStyledDialogHelper;
+  Dlg: TForm;
+  Hdr, BadgeBg, Footer, TopLine, AccentBar: TPanel;
+  BadgeCircle: TShape;
+  BadgeGlyph, LblTitle, LblSub, LblRow, LblKey: TLabel;
+  EdtPath: TEdit;
+  MemoErr: TMemo;
+  RowCard: TCardPanel;
+  BtnOk, BtnFolder: TUiButton;
+  AccentColor, AccentHover, SoftBg: TColor;
+  Glyph: string;
+  Lines: TArray<string>;
+  Line, CleanLine, FilePath, OtherLines: string;
+  Y, I, RowH: Integer;
+begin
+  case AKind of
+    sdkSuccess:
+      begin
+        AccentColor := CLR_GREEN;
+        AccentHover := CLR_GREEN_HOVER;
+        SoftBg := CLR_GREEN_BG;
+        Glyph := '✓';
+      end;
+    sdkWarning:
+      begin
+        AccentColor := CLR_AMBER;
+        AccentHover := CLR_AMBER_HOVER;
+        SoftBg := CLR_AMBER_BG;
+        Glyph := '!';
+      end;
+    sdkError:
+      begin
+        AccentColor := CLR_RED;
+        AccentHover := $002A2AA8;
+        SoftBg := CLR_RED_BG;
+        Glyph := '✕';
+      end;
+  else
+    begin
+      AccentColor := CLR_BRAND;
+      AccentHover := CLR_BRAND_HOVER;
+      SoftBg := CLR_BRAND_SOFT;
+      Glyph := 'i';
+    end;
+  end;
+
+  Helper := TStyledDialogHelper.Create;
+  Dlg := TForm.CreateNew(AOwner);
+  try
+    Helper.FDialog := Dlg;
+    Helper.FTargetFile := '';
+
+    Dlg.Caption := ATitle;
+    Dlg.BorderStyle := bsDialog;
+    Dlg.Position := poScreenCenter;
+    Dlg.ClientWidth := DLG_W;
+    Dlg.Color := CLR_BG;
+    Dlg.Font.Name := 'Segoe UI';
+    Dlg.Font.Size := 9;
+    Dlg.KeyPreview := True;
+    Dlg.OnKeyDown := Helper.OnDlgKeyDown;
+    if not Application.Icon.Empty then
+      Dlg.Icon.Assign(Application.Icon);
+
+    // Cabeçalho colorido
+    Hdr := TPanel.Create(Dlg);
+    Hdr.Parent := Dlg;
+    Hdr.Left := 0; Hdr.Top := 0; Hdr.Width := DLG_W; Hdr.Height := 70;
+    Hdr.BevelOuter := bvNone;
+    Hdr.ParentBackground := False;
+    Hdr.Color := AccentColor;
+
+    BadgeBg := TPanel.Create(Hdr);
+    BadgeBg.Parent := Hdr;
+    BadgeBg.Left := 20; BadgeBg.Top := 15; BadgeBg.Width := 40; BadgeBg.Height := 40;
+    BadgeBg.BevelOuter := bvNone;
+    BadgeBg.ParentBackground := False;
+    BadgeBg.Color := AccentColor;
+
+    BadgeCircle := TShape.Create(BadgeBg);
+    BadgeCircle.Parent := BadgeBg;
+    BadgeCircle.Shape := stCircle;
+    BadgeCircle.Left := 0; BadgeCircle.Top := 0; BadgeCircle.Width := 40; BadgeCircle.Height := 40;
+    BadgeCircle.Brush.Color := clWhite;
+    BadgeCircle.Pen.Color := clWhite;
+
+    BadgeGlyph := MakeLabel(BadgeBg, 0, 0, 40, 40, Glyph, 15, True, AccentColor);
+    BadgeGlyph.Alignment := taCenter;
+    BadgeGlyph.Transparent := True;
+
+    LblTitle := MakeLabel(Hdr, 74, 13, DLG_W - 94, 24, ATitle, 13, True, clWhite);
+    LblTitle.Transparent := True;
+
+    LblSub := MakeLabel(Hdr, 74, 37, DLG_W - 94, 18, ASubtitle, 9, False, $00F5F5F5);
+    LblSub.Transparent := True;
+
+    // Monta blocos estruturados do corpo
+    Y := 86;
+    FilePath := '';
+    OtherLines := '';
+    Lines := ABody.Replace(#13#10, #10).Split([#10]);
+
+    for I := 0 to High(Lines) do
+    begin
+      Line := Trim(Lines[I]);
+      if Line = '' then
+        Continue;
+
+      // Ignora primeira linha redundante se for igual ao título
+      if (I = 0) and (Pos('concluído', LowerCase(Line)) > 0) and (AKind = sdkSuccess) then
+        Continue;
+
+      if Line.StartsWith('Arquivo:', True) then
+      begin
+        FilePath := Trim(Copy(Line, Length('Arquivo:') + 1, MaxInt));
+        Helper.FTargetFile := FilePath;
+
+        RowCard := TCardPanel.CreateCard(Dlg, Dlg, BODY_LEFT, Y, BODY_W, 56, True);
+        RowCard.AccentColor := CLR_BRAND;
+        LblKey := MakeLabel(RowCard, 16, 8, BODY_W - 32, 16, 'ARQUIVO GERADO', 7, True, CLR_MUTED);
+        LblKey.Transparent := True;
+
+        EdtPath := TEdit.Create(RowCard);
+        EdtPath.Parent := RowCard;
+        EdtPath.Left := 16; EdtPath.Top := 26; EdtPath.Width := BODY_W - 32; EdtPath.Height := 22;
+        EdtPath.BorderStyle := bsNone;
+        EdtPath.Color := clWhite;
+        EdtPath.ReadOnly := True;
+        EdtPath.Font.Name := 'Consolas';
+        EdtPath.Font.Size := 8;
+        EdtPath.Font.Color := CLR_TEXT;
+        EdtPath.Text := FilePath;
+        EdtPath.Hint := FilePath;
+        EdtPath.ShowHint := True;
+        Inc(Y, 66);
+      end
+      else if Line.StartsWith('Pastas:', True) then
+      begin
+        CleanLine := Trim(Copy(Line, Length('Pastas:') + 1, MaxInt));
+        RowCard := TCardPanel.CreateCard(Dlg, Dlg, BODY_LEFT, Y, BODY_W, 54, False);
+        MakeLabel(RowCard, 14, 7, BODY_W - 28, 16, 'CONTEÚDO DO BACKUP', 7, True, CLR_MUTED).Transparent := True;
+        LblRow := MakeLabel(RowCard, 14, 24, BODY_W - 28, 24, CleanLine, 8, False, CLR_TEXT);
+        LblRow.WordWrap := True;
+        LblRow.Transparent := True;
+        Inc(Y, 64);
+      end
+      else if Line.StartsWith('[+]') then
+      begin
+        CleanLine := Trim(Copy(Line, 4, MaxInt));
+        RowCard := TCardPanel.CreateCard(Dlg, Dlg, BODY_LEFT, Y, BODY_W, 44, True);
+        RowCard.Color := CLR_GREEN_BG;
+        RowCard.AccentColor := CLR_GREEN;
+        AccentBar := TPanel.Create(RowCard);
+        AccentBar.Parent := RowCard;
+        AccentBar.Left := 12; AccentBar.Top := 11; AccentBar.Width := 22; AccentBar.Height := 22;
+        AccentBar.BevelOuter := bvNone;
+        AccentBar.ParentBackground := False;
+        AccentBar.Color := CLR_GREEN;
+        LblKey := MakeLabel(AccentBar, 0, 0, 22, 22, '✓', 9, True, clWhite);
+        LblKey.Alignment := taCenter;
+        LblKey.Transparent := True;
+
+        LblRow := MakeLabel(RowCard, 42, 6, BODY_W - 56, 32, CleanLine, 9, True, $00265B1C);
+        LblRow.WordWrap := True;
+        LblRow.Transparent := True;
+        Inc(Y, 54);
+      end
+      else if Line.StartsWith('[-]') then
+      begin
+        CleanLine := Trim(Copy(Line, 4, MaxInt));
+        RowCard := TCardPanel.CreateCard(Dlg, Dlg, BODY_LEFT, Y, BODY_W, 50, True);
+        RowCard.Color := CLR_AMBER_BG;
+        RowCard.AccentColor := CLR_AMBER;
+        AccentBar := TPanel.Create(RowCard);
+        AccentBar.Parent := RowCard;
+        AccentBar.Left := 12; AccentBar.Top := 14; AccentBar.Width := 22; AccentBar.Height := 22;
+        AccentBar.BevelOuter := bvNone;
+        AccentBar.ParentBackground := False;
+        AccentBar.Color := CLR_AMBER;
+        LblKey := MakeLabel(AccentBar, 0, 0, 22, 22, '!', 9, True, clWhite);
+        LblKey.Alignment := taCenter;
+        LblKey.Transparent := True;
+
+        LblRow := MakeLabel(RowCard, 42, 6, BODY_W - 56, 38, CleanLine, 8, False, $00114E87);
+        LblRow.WordWrap := True;
+        LblRow.Transparent := True;
+        Inc(Y, 60);
+      end
+      else
+      begin
+        if OtherLines <> '' then
+          OtherLines := OtherLines + sLineBreak;
+        OtherLines := OtherLines + Line;
+      end;
+    end;
+
+    if OtherLines <> '' then
+    begin
+      if Length(OtherLines) > 220 then
+      begin
+        MemoErr := TMemo.Create(Dlg);
+        MemoErr.Parent := Dlg;
+        MemoErr.Left := BODY_LEFT; MemoErr.Top := Y; MemoErr.Width := BODY_W; MemoErr.Height := 128;
+        MemoErr.ReadOnly := True;
+        MemoErr.ScrollBars := ssVertical;
+        MemoErr.Color := clWhite;
+        MemoErr.Font.Name := 'Consolas';
+        MemoErr.Font.Size := 8;
+        MemoErr.Font.Color := CLR_TEXT;
+        MemoErr.Text := OtherLines;
+        Inc(Y, 138);
+      end
+      else
+      begin
+        if Length(OtherLines) > 100 then
+          RowH := 76
+        else
+          RowH := 56;
+        RowCard := TCardPanel.CreateCard(Dlg, Dlg, BODY_LEFT, Y, BODY_W, RowH, True);
+        RowCard.Color := SoftBg;
+        RowCard.AccentColor := AccentColor;
+        LblRow := MakeLabel(RowCard, 16, 8, BODY_W - 32, RowH - 16, OtherLines, 9, False, CLR_TEXT);
+        LblRow.WordWrap := True;
+        LblRow.Transparent := True;
+        Inc(Y, RowH + 10);
+      end;
+    end;
+
+    Inc(Y, 4);
+
+    // Rodapé com botões
+    Footer := TPanel.Create(Dlg);
+    Footer.Parent := Dlg;
+    Footer.Left := 0; Footer.Top := Y; Footer.Width := DLG_W; Footer.Height := 58;
+    Footer.BevelOuter := bvNone;
+    Footer.ParentBackground := False;
+    Footer.Color := clWhite;
+
+    TopLine := TPanel.Create(Footer);
+    TopLine.Parent := Footer;
+    TopLine.Left := 0; TopLine.Top := 0; TopLine.Width := DLG_W; TopLine.Height := 1;
+    TopLine.BevelOuter := bvNone;
+    TopLine.ParentBackground := False;
+    TopLine.Color := CLR_BORDER;
+
+    if Helper.FTargetFile <> '' then
+    begin
+      BtnFolder := TUiButton.CreateStyled(
+        Dlg, Footer, 20, 12, 138, 34,
+        'Abrir Pasta',
+        CLR_NEUTRAL_BG, CLR_NEUTRAL_HOV, CLR_TEXT, CLR_BORDER
+      );
+      BtnFolder.OnClick := Helper.OnOpenFolderClick;
+    end;
+
+    BtnOk := TUiButton.CreateStyled(
+      Dlg, Footer, DLG_W - 140, 12, 120, 34,
+      'OK',
+      AccentColor, AccentHover, clWhite, clNone
+    );
+    BtnOk.OnClick := Helper.OnOkClick;
+
+    Dlg.ClientHeight := Y + 58;
+    Dlg.ShowModal;
+  finally
+    Dlg.Free;
+    Helper.Free;
+  end;
+end;
+
+function PromptCredentials(AOwner: TComponent; out AUser, APass: string): Boolean;
+var
+  Dlg: TForm;
+  EdtUser, EdtPass: TEdit;
+  BtnOk, BtnCancel: TButton;
+  Lbl: TLabel;
+begin
+  Result := False;
+  AUser := '';
+  APass := '';
+
+  Dlg := TForm.CreateNew(AOwner);
+  try
+    Dlg.Caption := 'Credenciais do Banco';
+    Dlg.BorderStyle := bsDialog;
+    Dlg.Position := poScreenCenter;
+    Dlg.ClientWidth := 380;
+    Dlg.ClientHeight := 196;
+    Dlg.Color := CLR_BG;
+    Dlg.Font.Name := 'Segoe UI';
+    Dlg.Font.Size := 9;
+
+    Lbl := MakeLabel(Dlg, 20, 14, 340, 32, 'Informe o usuário e a senha do banco de dados:', 9, False, CLR_MUTED);
+    Lbl.WordWrap := True;
+
+    MakeLabel(Dlg, 20, 56, 70, 22, 'Usuário:', 9, True, CLR_TEXT);
+    EdtUser := TEdit.Create(Dlg);
+    EdtUser.Parent := Dlg;
+    EdtUser.Left := 96; EdtUser.Top := 54; EdtUser.Width := 264; EdtUser.Height := 25;
+    EdtUser.Text := 'SYSDBA';
+
+    MakeLabel(Dlg, 20, 92, 70, 22, 'Senha:', 9, True, CLR_TEXT);
+    EdtPass := TEdit.Create(Dlg);
+    EdtPass.Parent := Dlg;
+    EdtPass.Left := 96; EdtPass.Top := 90; EdtPass.Width := 264; EdtPass.Height := 25;
+    EdtPass.PasswordChar := '*';
+
+    BtnOk := TButton.Create(Dlg);
+    BtnOk.Parent := Dlg;
+    BtnOk.Left := 148; BtnOk.Top := 140; BtnOk.Width := 102; BtnOk.Height := 32;
+    BtnOk.Caption := 'Salvar';
+    BtnOk.Default := True;
+    BtnOk.ModalResult := mrOk;
+
+    BtnCancel := TButton.Create(Dlg);
+    BtnCancel.Parent := Dlg;
+    BtnCancel.Left := 258; BtnCancel.Top := 140; BtnCancel.Width := 102; BtnCancel.Height := 32;
+    BtnCancel.Caption := 'Cancelar';
+    BtnCancel.Cancel := True;
+    BtnCancel.ModalResult := mrCancel;
+
+    Dlg.ActiveControl := EdtPass;
+    if Dlg.ShowModal = mrOk then
+    begin
+      AUser := Trim(EdtUser.Text);
+      APass := EdtPass.Text;
+      Result := (AUser <> '') and (APass <> '');
+    end;
+  finally
+    Dlg.Free;
+  end;
+end;
+
+{ TMainForm }
+
+constructor TMainForm.Create(AOwner: TComponent);
+var
+  Migrated: Boolean;
+begin
+  inherited CreateNew(AOwner);
+  FBusy := False;
+  FActivePageIdx := 0;
+
+  FCfg := LoadAppConfig(Migrated);
+
+  Caption := 'AutoBackup (' + {$IFDEF WIN64}'64 bits'{$ELSE}'32 bits'{$ENDIF} + ') — Backup e Restauração (SyndPonto)';
+  BorderStyle := bsSingle;
+  BorderIcons := [biSystemMenu, biMinimize];
+  Position := poScreenCenter;
+  ClientWidth := 820;
+  ClientHeight := 624;
+  Color := CLR_BG;
+  DoubleBuffered := True;
+  Font.Name := 'Segoe UI';
+  Font.Size := 9;
+  Font.Color := CLR_TEXT;
+  KeyPreview := True;
+  OnKeyDown := OnFormKeyDown;
+  OnShow := OnFormShow;
+  if not Application.Icon.Empty then
+    Icon.Assign(Application.Icon);
+
+  BuildUi;
+  PopulateFromConfig;
+  SwitchPage(0);
+  CheckServiceStatus;
+end;
+
+procedure TMainForm.CreateParams(var Params: TCreateParams);
+begin
+  inherited CreateParams(Params);
+  Params.ExStyle := (Params.ExStyle or WS_EX_APPWINDOW) and (not WS_EX_TOOLWINDOW);
+  Params.WndParent := 0;
+end;
+
+procedure TMainForm.OnFormShow(Sender: TObject);
+begin
+  ShowWindow(Handle, SW_SHOWNORMAL);
+  BringToFront;
+  SetForegroundWindow(Handle);
+end;
+
+constructor TMainForm.CreateMain;
+begin
+  Create(nil);
+end;
+
+procedure TMainForm.OnFormKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
+begin
+  if Key = VK_F5 then
+  begin
+    Key := 0;
+    OnRefreshClick(Self);
+  end
+  else if Key = VK_F3 then
+  begin
+    Key := 0;
+    if FBtnStartService.Enabled then
+      OnStartService(Self);
+  end
+  else if Key = VK_ESCAPE then
+  begin
+    Key := 0;
+    Close;
+  end
+  else if Key = VK_RETURN then
+  begin
+    if not (ActiveControl is TButton) then
+    begin
+      Key := 0;
+      SelectNext(ActiveControl, True, True);
+    end;
+  end;
+end;
+
+procedure TMainForm.BuildUi;
+var
+  I: Integer;
+begin
+  BuildHeader;
+  BuildNavBar;
+
+  for I := 0 to 1 do
+  begin
+    FPages[I] := TPanel.Create(Self);
+    FPages[I].Parent := Self;
+    FPages[I].Left := 0;
+    FPages[I].Top := 106;
+    FPages[I].Width := ClientWidth;
+    FPages[I].Height := ClientHeight - 106 - 38;
+    FPages[I].BevelOuter := bvNone;
+    FPages[I].ParentBackground := False;
+    FPages[I].Color := CLR_BG;
+    FPages[I].Visible := (I = 0);
+  end;
+
+  BuildBackupTab;
+  BuildRestoreTab;
+  BuildStatusBar;
+end;
+
+procedure TMainForm.BuildHeader;
+var
+  Hdr, Accent: TPanel;
+  ImgIcon: TImage;
+  LblTitle, LblSub, LblBadge: TLabel;
+begin
+  Hdr := TPanel.Create(Self);
+  Hdr.Parent := Self;
+  Hdr.Left := 0; Hdr.Top := 0; Hdr.Width := ClientWidth; Hdr.Height := 62;
+  Hdr.BevelOuter := bvNone;
+  Hdr.ParentBackground := False;
+  Hdr.Color := CLR_BRAND_DARK;
+
+  Accent := TPanel.Create(Hdr);
+  Accent.Parent := Hdr;
+  Accent.Left := 0; Accent.Top := 59; Accent.Width := ClientWidth; Accent.Height := 3;
+  Accent.BevelOuter := bvNone;
+  Accent.ParentBackground := False;
+  Accent.Color := CLR_BRAND;
+
+  if not Application.Icon.Empty then
+  begin
+    ImgIcon := TImage.Create(Hdr);
+    ImgIcon.Parent := Hdr;
+    ImgIcon.Left := 20; ImgIcon.Top := 13; ImgIcon.Width := 34; ImgIcon.Height := 34;
+    ImgIcon.Stretch := True;
+    ImgIcon.Picture.Icon.Assign(Application.Icon);
+  end;
+
+  LblTitle := MakeLabel(Hdr, 64, 9, 460, 26, 'AutoBackup', 15, True, clWhite);
+  LblTitle.Font.Name := 'Segoe UI Semibold';
+
+  LblSub := MakeLabel(Hdr, 64, 34, 520, 18, 'Backup e Restauração Automática  •  SyndPonto', 9, False, $00E3D7CB);
+  LblSub.Transparent := True;
+
+  LblBadge := MakeLabel(Hdr, ClientWidth - 150, 20, 128, 22, {$IFDEF WIN64}'64 bits  •  Backup'{$ELSE}'32 bits  •  Backup'{$ENDIF}, 8, True, $00F3E8DC);
+  LblBadge.Alignment := taCenter;
+  LblBadge.Transparent := False;
+  LblBadge.Color := CLR_BRAND;
+end;
+
+procedure TMainForm.BuildNavBar;
+var
+  Nav, Line: TPanel;
+begin
+  Nav := TPanel.Create(Self);
+  Nav.Parent := Self;
+  Nav.Left := 0; Nav.Top := 62; Nav.Width := ClientWidth; Nav.Height := 44;
+  Nav.BevelOuter := bvNone;
+  Nav.ParentBackground := False;
+  Nav.Color := clWhite;
+
+  Line := TPanel.Create(Nav);
+  Line.Parent := Nav;
+  Line.Left := 0; Line.Top := 43; Line.Width := ClientWidth; Line.Height := 1;
+  Line.BevelOuter := bvNone;
+  Line.ParentBackground := False;
+  Line.Color := CLR_BORDER;
+
+  FTabButtons[0] := TUiButton.CreateTab(Self, Nav, 18, 150, 'Backup e Serviço', 0);
+  FTabButtons[0].OnClick := OnTabClick;
+
+  FTabButtons[1] := TUiButton.CreateTab(Self, Nav, 172, 150, 'Restauração', 1);
+  FTabButtons[1].OnClick := OnTabClick;
+end;
+
+procedure TMainForm.BuildStatusBar;
+var
+  Bar, TopLine: TPanel;
+  LblHint: TLabel;
+begin
+  Bar := TPanel.Create(Self);
+  Bar.Parent := Self;
+  Bar.Left := 0; Bar.Top := ClientHeight - 38; Bar.Width := ClientWidth; Bar.Height := 38;
+  Bar.BevelOuter := bvNone;
+  Bar.ParentBackground := False;
+  Bar.Color := clWhite;
+
+  TopLine := TPanel.Create(Bar);
+  TopLine.Parent := Bar;
+  TopLine.Left := 0; TopLine.Top := 0; TopLine.Width := ClientWidth; TopLine.Height := 1;
+  TopLine.BevelOuter := bvNone;
+  TopLine.ParentBackground := False;
+  TopLine.Color := CLR_BORDER;
+
+  FStatusDot := CreateLed(Bar, 20, 13, 12);
+  FLblStatus := MakeLabel(Bar, 38, 8, 420, 22, 'Inicializando...', 9, True, CLR_TEXT);
+
+  LblHint := MakeLabel(
+    Bar, 464, 8, ClientWidth - 484, 22,
+    'F5 Atualizar  •  F3 Iniciar  •  Esc Sair',
+    8, False, CLR_MUTED
+  );
+  LblHint.Alignment := taRightJustify;
+end;
+
+procedure TMainForm.SwitchPage(AIndex: Integer);
+var
+  I: Integer;
+begin
+  FActivePageIdx := AIndex;
+  for I := 0 to 1 do
+  begin
+    FPages[I].Visible := (I = AIndex);
+    FTabButtons[I].ActiveTab := (I = AIndex);
+  end;
+end;
+
+procedure TMainForm.OnTabClick(Sender: TObject);
+begin
+  SwitchPage(TComponent(Sender).Tag);
+end;
+
+procedure TMainForm.BuildBackupTab;
+var
+  Pg: TPanel;
+  CardCfg, CardDays, CardTimes, CardActions: TCardPanel;
+  BtnBrowseDest, BtnBrowseGbak: TUiButton;
+  I, Col, Row: Integer;
+begin
+  Pg := FPages[0];
+
+  // 1. Card principal do Serviço de Backup (limpo, sem detalhes internos do Windows)
+  FCardBkpSvc := TCardPanel.CreateCard(Self, Pg, 20, 16, ClientWidth - 40, 68, True);
+  FLedBkpSvc := CreateLed(FCardBkpSvc, 20, 27, 14);
+  MakeLabel(FCardBkpSvc, 42, 13, 280, 22, 'Serviço de Backup', 11, True, CLR_TEXT);
+  FLblBkpSvcState := MakeLabel(FCardBkpSvc, 42, 36, 280, 18, 'Verificando...', 9, True, CLR_MUTED);
+
+  FBtnStartService := TUiButton.CreateStyled(Self, FCardBkpSvc, 536, 18, 118, 32, 'Iniciar (F3)', CLR_GREEN, CLR_GREEN_HOVER, clWhite, clNone);
+  FBtnStartService.OnClick := OnStartService;
+
+  FBtnStopService := TUiButton.CreateStyled(Self, FCardBkpSvc, 662, 18, 102, 32, 'Parar', CLR_AMBER, CLR_AMBER_HOVER, clWhite, clNone);
+  FBtnStopService.OnClick := OnStopService;
+
+  // 2. Card de configurações de pasta/gbak (sem seleção Interna/Externa)
+  CardCfg := TCardPanel.CreateCard(Self, Pg, 20, 96, ClientWidth - 40, 134, False);
+  MakeLabel(CardCfg, 16, 12, 128, 20, 'Pastas do Backup:', 9, True, CLR_TEXT);
+  FLblFoldersInfo := MakeLabel(CardCfg, 148, 12, 616, 20, GetBackupFoldersSummary(GetDefaultSystemDir), 9, False, CLR_BRAND);
+
+  MakeLabel(CardCfg, 16, 42, 128, 22, 'Pasta de Destino:', 9, True, CLR_TEXT);
+  FEdtDestPath := TEdit.Create(CardCfg);
+  FEdtDestPath.Parent := CardCfg;
+  FEdtDestPath.Left := 148; FEdtDestPath.Top := 40; FEdtDestPath.Width := 512; FEdtDestPath.Height := 25;
+  FEdtDestPath.OnExit := OnDestExit;
+
+  BtnBrowseDest := TUiButton.CreateStyled(Self, CardCfg, 670, 38, 94, 28, 'Procurar...', CLR_NEUTRAL_BG, CLR_NEUTRAL_HOV, CLR_TEXT, CLR_BORDER);
+  BtnBrowseDest.OnClick := OnBrowseDest;
+
+  MakeLabel(CardCfg, 16, 73, 128, 22, 'Volume:', 9, True, CLR_TEXT);
+  FCmbVolume := TComboBox.Create(CardCfg);
+  FCmbVolume.Parent := CardCfg;
+  FCmbVolume.Left := 148; FCmbVolume.Top := 71; FCmbVolume.Width := 120;
+  FCmbVolume.Style := csDropDownList;
+  FCmbVolume.Items.Add('Único');
+  FCmbVolume.Items.Add('20 MB');
+  FCmbVolume.Items.Add('10 MB');
+  FCmbVolume.Items.Add('5 MB');
+  FCmbVolume.Items.Add('1 MB');
+
+  MakeLabel(CardCfg, 304, 73, 86, 22, 'Atraso (seg):', 9, True, CLR_TEXT);
+  FEdtInitDelay := TEdit.Create(CardCfg);
+  FEdtInitDelay.Parent := CardCfg;
+  FEdtInitDelay.Left := 394; FEdtInitDelay.Top := 71; FEdtInitDelay.Width := 90; FEdtInitDelay.Height := 25;
+
+  MakeLabel(CardCfg, 524, 73, 134, 22, 'Manter backups (dias):', 9, True, CLR_TEXT);
+  FEdtRetention := TEdit.Create(CardCfg);
+  FEdtRetention.Parent := CardCfg;
+  FEdtRetention.Left := 664; FEdtRetention.Top := 71; FEdtRetention.Width := 100; FEdtRetention.Height := 25;
+
+  MakeLabel(CardCfg, 16, 104, 128, 22, 'Caminho gbak.exe:', 9, True, CLR_TEXT);
+  FEdtGbakPath := TEdit.Create(CardCfg);
+  FEdtGbakPath.Parent := CardCfg;
+  FEdtGbakPath.Left := 148; FEdtGbakPath.Top := 102; FEdtGbakPath.Width := 512; FEdtGbakPath.Height := 25;
+
+  BtnBrowseGbak := TUiButton.CreateStyled(Self, CardCfg, 670, 100, 94, 28, 'Procurar...', CLR_NEUTRAL_BG, CLR_NEUTRAL_HOV, CLR_TEXT, CLR_BORDER);
+  BtnBrowseGbak.OnClick := OnBrowseGbak;
+
+  // 3. Dias da semana
+  CardDays := TCardPanel.CreateCard(Self, Pg, 20, 240, 204, 174, False);
+  MakeLabel(CardDays, 16, 10, 172, 18, 'DIAS DA SEMANA', 8, True, CLR_MUTED);
+  for I := 0 to 6 do
+  begin
+    FDayChecks[I] := TCheckBox.Create(CardDays);
+    FDayChecks[I].Parent := CardDays;
+    FDayChecks[I].Left := 18;
+    FDayChecks[I].Top := 30 + (I * 20);
+    FDayChecks[I].Width := 160;
+    FDayChecks[I].Caption := DAY_NAMES[I];
+  end;
+
+  // 4. Horários
+  CardTimes := TCardPanel.CreateCard(Self, Pg, 236, 240, ClientWidth - 256, 174, False);
+  MakeLabel(CardTimes, 16, 10, 240, 18, 'HORÁRIOS DE EXECUÇÃO', 8, True, CLR_MUTED);
+  for I := 0 to 23 do
+  begin
+    Col := I div 6;
+    Row := I mod 6;
+    FTimeChecks[I] := TCheckBox.Create(CardTimes);
+    FTimeChecks[I].Parent := CardTimes;
+    FTimeChecks[I].Left := 24 + (Col * 134);
+    FTimeChecks[I].Top := 32 + (Row * 23);
+    FTimeChecks[I].Width := 96;
+    FTimeChecks[I].Caption := Format('%.2d:00', [I]);
+  end;
+
+  // 5. Barra inferior de ações
+  CardActions := TCardPanel.CreateCard(Self, Pg, 20, 424, ClientWidth - 40, 48, False);
+  FBtnRefresh := TUiButton.CreateStyled(Self, CardActions, 14, 8, 150, 32, 'Atualizar (F5)', CLR_NEUTRAL_BG, CLR_NEUTRAL_HOV, CLR_TEXT, CLR_BORDER);
+  FBtnRefresh.OnClick := OnRefreshClick;
+
+  FBtnRunBackup := TUiButton.CreateStyled(Self, CardActions, 536, 8, 228, 32, 'Fazer Backup Agora', CLR_BRAND, CLR_BRAND_HOVER, clWhite, clNone);
+  FBtnRunBackup.OnClick := OnRunManualBackup;
+end;
+
+procedure TMainForm.BuildRestoreTab;
+var
+  Pg: TPanel;
+  Card, CardInfo: TCardPanel;
+  BtnBrowse: TUiButton;
+begin
+  Pg := FPages[1];
+
+  Card := TCardPanel.CreateCard(Self, Pg, 20, 20, ClientWidth - 40, 214, True);
+  Card.AccentColor := CLR_BRAND;
+
+  MakeLabel(Card, 24, 18, 520, 24, 'Restauração de Backup', 12, True, CLR_TEXT);
+  MakeLabel(Card, 24, 44, 720, 20, 'Selecione um arquivo de backup (.zip, .fbk ou .gbak) para validar ou restaurar os dados.', 9, False, CLR_MUTED);
+
+  MakeLabel(Card, 24, 82, 300, 20, 'Arquivo de Origem:', 9, True, CLR_TEXT);
+  FEdtRestoreSrc := TEdit.Create(Card);
+  FEdtRestoreSrc.Parent := Card;
+  FEdtRestoreSrc.Left := 24; FEdtRestoreSrc.Top := 104; FEdtRestoreSrc.Width := 624; FEdtRestoreSrc.Height := 26;
+
+  BtnBrowse := TUiButton.CreateStyled(Self, Card, 658, 102, 102, 29, 'Procurar...', CLR_NEUTRAL_BG, CLR_NEUTRAL_HOV, CLR_TEXT, CLR_BORDER);
+  BtnBrowse.OnClick := OnBrowseRestoreSrc;
+
+  FBtnValidateRestore := TUiButton.CreateStyled(Self, Card, 24, 152, 248, 38, 'Validar Arquivo', clWhite, CLR_BRAND_SOFT, CLR_BRAND, CLR_BRAND);
+  FBtnValidateRestore.OnClick := OnValidateRestoreSrc;
+
+  FBtnRunRestore := TUiButton.CreateStyled(Self, Card, 286, 152, 248, 38, 'Iniciar Restauração', CLR_AMBER, CLR_AMBER_HOVER, clWhite, clNone);
+  FBtnRunRestore.OnClick := OnRunManualRestore;
+
+  CardInfo := TCardPanel.CreateCard(Self, Pg, 20, 248, ClientWidth - 40, 104, False);
+  MakeLabel(CardInfo, 20, 14, 400, 20, 'COMO FUNCIONA', 8, True, CLR_MUTED);
+  MakeLabel(
+    CardInfo, 20, 38, 740, 52,
+    '• Validar Arquivo: testa a integridade do backup em uma pasta temporária, sem alterar os dados em uso.' + sLineBreak +
+    '• Iniciar Restauração: exige a Senha do Dia antes de substituir os arquivos atuais.',
+    9, False, CLR_TEXT
+  ).WordWrap := True;
+end;
+
+procedure TMainForm.PopulateFromConfig;
+var
+  I: Integer;
+begin
+  FLblFoldersInfo.Caption := GetBackupFoldersSummary(GetDefaultSystemDir);
+  FEdtDestPath.Text := FCfg.DestPath;
+  FCmbVolume.ItemIndex := VolumeCodeToIndex(FCfg.VolumeOption);
+  FEdtInitDelay.Text := IntToStr(FCfg.IniciarBackupSeg);
+  FEdtGbakPath.Text := FCfg.GbakPath;
+  FEdtRetention.Text := IntToStr(FCfg.RetentionDays);
+
+  for I := 0 to 6 do
+    FDayChecks[I].Checked := FCfg.DiasMarcados[I];
+  for I := 0 to 23 do
+    FTimeChecks[I].Checked := FCfg.HorariosMarcados[I];
+end;
+
+procedure TMainForm.ReadControlsToConfig(out ACfg: TAppConfig);
+var
+  I, Ret, InitSec: Integer;
+  DriveLetter: string;
+begin
+  ACfg := FCfg;
+  ACfg.DestPath := NormalizeDestPath(FEdtDestPath.Text);
+  ACfg.UnidadeBkp := 'INTERNA';
+  ACfg.VolumeOption := IndexToVolumeCode(FCmbVolume.ItemIndex);
+
+  if not TryStrToInt(Trim(FEdtInitDelay.Text), InitSec) or (InitSec < 0) then
+    InitSec := 60;
+  ACfg.IniciarBackupSeg := InitSec;
+
+  ACfg.GbakPath := Trim(FEdtGbakPath.Text);
+  if not TryStrToInt(Trim(FEdtRetention.Text), Ret) or (Ret < 0) then
+    Ret := 5;
+  ACfg.RetentionDays := Ret;
+
+  DriveLetter := GetDriveLetterFromPath(ACfg.DestPath);
+  if DriveLetter <> '' then
+  begin
+    ACfg.TipoDrive := GetDriveTypeName(ACfg.DestPath);
+    ACfg.NomeVolumeUnidade := GetVolumeGuidForDrive(DriveLetter);
+  end;
+  if Trim(ACfg.NomeServico) = '' then
+    ACfg.NomeServico := DeriveServiceSuffix(GetDefaultSystemDir);
+
+  for I := 0 to 6 do
+    ACfg.DiasMarcados[I] := FDayChecks[I].Checked;
+  for I := 0 to 23 do
+    ACfg.HorariosMarcados[I] := FTimeChecks[I].Checked;
+end;
+
+function TMainForm.EnsureDbCredentials(out ADbUser, ADbPass: string): Boolean;
+var
+  Stored: TStoredCredentials;
+begin
+  if GetDbCredentials(ADbUser, ADbPass) then
+    Exit(True);
+
+  if PromptCredentials(Self, ADbUser, ADbPass) then
+  begin
+    Stored := LoadStoredCredentials;
+    Stored.DbUser := ADbUser;
+    Stored.DbPassPlain := ADbPass;
+    SaveStoredCredentials(Stored);
+    LogEvent('Credenciais do banco salvas com proteção Windows DPAPI.', 'INFO');
+    Exit(True);
+  end;
+
+  Result := False;
+end;
+
+procedure TMainForm.OnRefreshClick(Sender: TObject);
+begin
+  CheckServiceStatus;
+end;
+
+procedure TMainForm.OnDestExit(Sender: TObject);
+begin
+  FEdtDestPath.Text := NormalizeDestPath(FEdtDestPath.Text);
+end;
+
+function TMainForm.ValidatePaths(AAskSelectIfEmpty: Boolean): Boolean;
+var
+  DestClean, GbakPath: string;
+  Ret: Integer;
+begin
+  Result := False;
+  DestClean := NormalizeDestPath(FEdtDestPath.Text);
+  FEdtDestPath.Text := DestClean;
+
+  if DestClean = '' then
+  begin
+    MessageDlg('Por favor, informe a pasta de destino do backup.', mtWarning, [mbOK], 0);
+    if AAskSelectIfEmpty then
+      OnBrowseDest(Self);
+    Exit;
+  end;
+
+  GbakPath := Trim(FEdtGbakPath.Text);
+  if (GbakPath = '') or not SameText(ExtractFileName(GbakPath), 'gbak.exe') or not TFile.Exists(GbakPath) then
+  begin
+    MessageDlg('O caminho informado deve apontar para um arquivo válido chamado "gbak.exe".', mtWarning, [mbOK], 0);
+    Exit;
+  end;
+
+  if (not TryStrToInt(Trim(FEdtRetention.Text), Ret)) or (Ret < 0) then
+  begin
+    MessageDlg('A retenção de backups deve ser um número inteiro maior ou igual a zero.', mtWarning, [mbOK], 0);
+    Exit;
+  end;
+
+  Result := True;
+end;
+
+function TMainForm.ValidateSelections: Boolean;
+var
+  I: Integer;
+  HasDay, HasTime: Boolean;
+begin
+  Result := False;
+  if not ValidatePaths(True) then Exit;
+
+  HasDay := False;
+  for I := 0 to 6 do
+    if FDayChecks[I].Checked then
+      HasDay := True;
+
+  if not HasDay then
+  begin
+    if MessageDlg('Nenhum dia da semana está marcado. Deseja continuar mesmo assim?', mtConfirmation, [mbYes, mbNo], 0) <> mrYes then
+      Exit;
+  end;
+
+  HasTime := False;
+  for I := 0 to 23 do
+    if FTimeChecks[I].Checked then
+      HasTime := True;
+
+  if not HasTime then
+  begin
+    MessageDlg('Selecione pelo menos um horário para o agendamento.', mtWarning, [mbOK], 0);
+    Exit;
+  end;
+
+  Result := True;
+end;
+
+procedure TMainForm.UpdateStatus(const AText: string; AColor: TColor);
+begin
+  FStatusDot.Brush.Color := AColor;
+  FLblStatus.Caption := AText;
+  FLblStatus.Font.Color := AColor;
+end;
+
+procedure TMainForm.ToggleScheduleControls(AEnabled: Boolean);
+var
+  I: Integer;
+begin
+  for I := 0 to 6 do
+    FDayChecks[I].Enabled := AEnabled;
+  for I := 0 to 23 do
+    FTimeChecks[I].Enabled := AEnabled;
+  FBtnRunBackup.Enabled := AEnabled;
+end;
+
+procedure TMainForm.CheckServiceStatus;
+begin
+  if IsServiceActive(GetInstancePrefix) then
+  begin
+    FCardBkpSvc.AccentColor := CLR_GREEN;
+    FLedBkpSvc.Brush.Color := CLR_GREEN;
+    FLblBkpSvcState.Caption := 'Em execução';
+    FLblBkpSvcState.Font.Color := CLR_GREEN;
+    FBtnStartService.Enabled := False;
+    FBtnStopService.Enabled := True;
+    UpdateStatus('Serviço de Backup Iniciado', CLR_GREEN);
+    ToggleScheduleControls(False);
+  end
+  else
+  begin
+    FCardBkpSvc.AccentColor := CLR_RED;
+    FLedBkpSvc.Brush.Color := CLR_RED;
+    FLblBkpSvcState.Caption := 'Parado';
+    FLblBkpSvcState.Font.Color := CLR_RED;
+    FBtnStartService.Enabled := True;
+    FBtnStopService.Enabled := False;
+    UpdateStatus('Serviço de Backup Parado', CLR_RED);
+    ToggleScheduleControls(True);
+  end;
+end;
+
+procedure TMainForm.OnBrowseDest(Sender: TObject);
+var
+  Dir, Clean, DriveLetter: string;
+begin
+  Dir := Trim(FEdtDestPath.Text);
+  if SelectDirectory('Selecione a Pasta de Destino', '', Dir) then
+  begin
+    if Pos('::', Dir) > 0 then
+    begin
+      MessageDlg('Selecione um diretório local ou unidade válida (não virtual).', mtWarning, [mbOK], 0);
+      Exit;
+    end;
+    Clean := NormalizeDestPath(Dir);
+    DriveLetter := GetDriveLetterFromPath(Clean);
+    if (Length(Clean) = 3) and (DriveLetter <> '') then
+      Clean := DriveLetter + '\BACKUP_SYNDPONTO';
+    FEdtDestPath.Text := Clean;
+    FCfg.TipoDrive := GetDriveTypeName(Clean);
+    FCfg.NomeVolumeUnidade := GetVolumeGuidForDrive(DriveLetter);
+  end;
+end;
+
+procedure TMainForm.OnBrowseGbak(Sender: TObject);
+var
+  Dlg: TOpenDialog;
+begin
+  Dlg := TOpenDialog.Create(Self);
+  try
+    Dlg.Title := 'Selecione o gbak.exe';
+    Dlg.Filter := 'Executável (*.exe)|*.exe|Todos os Arquivos (*.*)|*.*';
+    if Dlg.Execute then
+      FEdtGbakPath.Text := Dlg.FileName;
+  finally
+    Dlg.Free;
+  end;
+end;
+
+procedure TMainForm.OnBrowseRestoreSrc(Sender: TObject);
+var
+  Dlg: TOpenDialog;
+begin
+  Dlg := TOpenDialog.Create(Self);
+  try
+    Dlg.Title := 'Selecione o Backup';
+    Dlg.Filter := 'Backup (*.zip;*.fbk;*.gbak)|*.zip;*.fbk;*.gbak|Todos os Arquivos (*.*)|*.*';
+    if Dlg.Execute then
+      FEdtRestoreSrc.Text := Dlg.FileName;
+  finally
+    Dlg.Free;
+  end;
+end;
+
+procedure TMainForm.OnValidateRestoreSrc(Sender: TObject);
+var
+  SrcPath, GbakPath, DbUser, DbPass: string;
+begin
+  if FBusy then Exit;
+  SrcPath := Trim(FEdtRestoreSrc.Text);
+  if SrcPath = '' then
+  begin
+    MessageDlg('Selecione o arquivo de origem para validar.', mtWarning, [mbOK], 0);
+    Exit;
+  end;
+  if not EnsureDbCredentials(DbUser, DbPass) then
+    Exit;
+
+  GbakPath := Trim(FEdtGbakPath.Text);
+  FBusy := True;
+  FBtnValidateRestore.Enabled := False;
+  FBtnRunRestore.Enabled := False;
+  UpdateStatus('Validando arquivo de backup...', CLR_BRAND);
+
+  TThread.CreateAnonymousThread(
+    procedure
+    var
+      Ok: Boolean;
+      Msg: string;
+    begin
+      Ok := ValidateBackupArchive(SrcPath, GbakPath, DbUser, DbPass, Msg);
+      TThread.Queue(nil,
+        procedure
+        begin
+          FBusy := False;
+          FBtnValidateRestore.Enabled := True;
+          FBtnRunRestore.Enabled := True;
+          if Ok then
+          begin
+            UpdateStatus('Backup válido!', CLR_GREEN);
+            TStyledDialogHelper.Show(Self, sdkSuccess, 'Backup Válido!', 'Integridade confirmada em pasta temporária.', Msg);
+          end
+          else
+          begin
+            UpdateStatus('Backup inválido!', CLR_RED);
+            TStyledDialogHelper.Show(Self, sdkError, 'Backup Inválido', 'Foram encontrados problemas na verificação.', Msg);
+          end;
+        end
+      );
+    end
+  ).Start;
+end;
+
+procedure TMainForm.OnStartService(Sender: TObject);
+var
+  I: Integer;
+  DaysXml, Err: string;
+  Times: TList<string>;
+begin
+  if not ValidateSelections then
+    Exit;
+
+  ReadControlsToConfig(FCfg);
+  SaveAppConfig(FCfg);
+
+  DaysXml := '';
+  for I := 0 to 6 do
+    if FDayChecks[I].Checked then
+    begin
+      if DaysXml <> '' then
+        DaysXml := DaysXml + sLineBreak + '          ';
+      DaysXml := DaysXml + DAY_XML_TAGS[I];
+    end;
+
+  Times := TList<string>.Create;
+  try
+    for I := 0 to 23 do
+      if FTimeChecks[I].Checked then
+        Times.Add(Format('%.2d:00', [I]));
+
+    if ApplyWindowsSchedule(GetInstancePrefix, DaysXml, Times.ToArray, Err) then
+    begin
+      LogEvent('Serviço de backup iniciado.', 'INFO');
+      TStyledDialogHelper.Show(Self, sdkSuccess, 'Serviço Iniciado!', 'O backup automático está ativo.', 'Os horários selecionados foram salvos e o serviço está em execução.');
+    end
+    else
+      TStyledDialogHelper.Show(Self, sdkError, 'Erro ao Iniciar', 'Não foi possível ativar o serviço de backup.', Err);
+  finally
+    Times.Free;
+  end;
+
+  CheckServiceStatus;
+end;
+
+procedure TMainForm.OnStopService(Sender: TObject);
+var
+  Prefix: string;
+begin
+  Prefix := GetInstancePrefix;
+  RemoveWindowsSchedules(Prefix);
+  CheckServiceStatus;
+  LogEvent('Serviço de backup parado pelo usuário.', 'INFO');
+  TStyledDialogHelper.Show(Self, sdkInfo, 'Serviço Parado', 'O backup automático foi desativado.', 'Você pode reativá-lo a qualquer momento clicando em Iniciar (F3).');
+end;
+
+procedure TMainForm.OnRunManualBackup(Sender: TObject);
+var
+  CfgSnap: TAppConfig;
+  DbUser, DbPass, Prefix: string;
+begin
+  if FBusy then Exit;
+  if not ValidatePaths(True) then Exit;
+  if not EnsureDbCredentials(DbUser, DbPass) then Exit;
+
+  ReadControlsToConfig(CfgSnap);
+  TriggerImmediateBackupMarker;
+  Prefix := GetInstancePrefix;
+
+  FBusy := True;
+  FBtnRunBackup.Enabled := False;
+  UpdateStatus('Realizando backup, aguarde...', CLR_BRAND);
+
+  TThread.CreateAnonymousThread(
+    procedure
+    var
+      Lock: TSingleInstanceLock;
+      Ok, LockedOut: Boolean;
+      Msg: string;
+    begin
+      LockedOut := False;
+      Ok := False;
+      Msg := '';
+      Lock := TSingleInstanceLock.Create(Prefix);
+      try
+        if not Lock.Acquired then
+        begin
+          LockedOut := True;
+          Msg := 'Já existe um backup em andamento. Aguarde a conclusão.';
+        end
+        else
+          Ok := PerformBackup(CfgSnap, DbUser, DbPass, Msg);
+      finally
+        Lock.Free;
+      end;
+
+      TThread.Queue(nil,
+        procedure
+        begin
+          FBusy := False;
+          FBtnRunBackup.Enabled := True;
+          if LockedOut then
+          begin
+            UpdateStatus('Backup em andamento', CLR_BRAND);
+            TStyledDialogHelper.Show(Self, sdkWarning, 'Backup em Andamento', 'Aguarde a conclusão da operação atual.', Msg);
+          end
+          else if Ok then
+          begin
+            UpdateStatus('Backup concluído: ' + FormatDateTime('hh:nn:ss', Now), CLR_GREEN);
+            LogEvent('Backup manual concluído: ' + Msg, 'SUCESSO');
+            TStyledDialogHelper.Show(Self, sdkSuccess, 'Backup Concluído!', 'Cópia de segurança verificada com sucesso.', Msg);
+          end
+          else
+          begin
+            UpdateStatus('Erro no backup', CLR_RED);
+            LogEvent('Falha no backup manual: ' + Msg, 'ERRO');
+            TStyledDialogHelper.Show(Self, sdkError, 'Falha no Backup', 'Não foi possível concluir a operação.', Msg);
+          end;
+        end
+      );
+    end
+  ).Start;
+end;
+
+procedure TMainForm.OnRunManualRestore(Sender: TObject);
+var
+  SrcPath, RootDir, GbakPath, DbUser, DbPass: string;
+begin
+  if FBusy then Exit;
+  SrcPath := Trim(FEdtRestoreSrc.Text);
+  if SrcPath = '' then
+  begin
+    MessageDlg('Por favor, selecione o arquivo de origem para restauração.', mtWarning, [mbOK], 0);
+    Exit;
+  end;
+
+  if not TLoginForm.Execute('Segurança — Restauração', 'Digite a senha do dia para restaurar:', 'Restauração manual', 3) then
+    Exit;
+
+  if not EnsureDbCredentials(DbUser, DbPass) then Exit;
+
+  RootDir := GetDefaultSystemDir;
+  GbakPath := Trim(FEdtGbakPath.Text);
+
+  FBusy := True;
+  FBtnValidateRestore.Enabled := False;
+  FBtnRunRestore.Enabled := False;
+  UpdateStatus('Realizando restauração, aguarde...', CLR_BRAND);
+  LogEvent('Restauração manual iniciada. Origem: ' + SrcPath, 'INFO');
+
+  TThread.CreateAnonymousThread(
+    procedure
+    var
+      Ok: Boolean;
+      Msg: string;
+    begin
+      Ok := PerformRestore(SrcPath, RootDir, GbakPath, DbUser, DbPass, Msg);
+      TThread.Queue(nil,
+        procedure
+        begin
+          FBusy := False;
+          FBtnValidateRestore.Enabled := True;
+          FBtnRunRestore.Enabled := True;
+          if Ok then
+          begin
+            UpdateStatus('Restauração concluída: ' + FormatDateTime('hh:nn:ss', Now), CLR_GREEN);
+            LogEvent('Restauração concluída: ' + Msg, 'SUCESSO');
+            TStyledDialogHelper.Show(Self, sdkSuccess, 'Restauração Concluída!', 'Os arquivos foram restaurados com sucesso.', Msg);
+          end
+          else
+          begin
+            UpdateStatus('Erro na restauração', CLR_RED);
+            LogEvent('Falha na restauração: ' + Msg, 'ERRO');
+            TStyledDialogHelper.Show(Self, sdkError, 'Falha na Restauração', 'Não foi possível restaurar o backup.', Msg);
+          end;
+        end
+      );
+    end
+  ).Start;
+end;
+
+end.
