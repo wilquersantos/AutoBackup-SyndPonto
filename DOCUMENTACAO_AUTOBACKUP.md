@@ -22,7 +22,11 @@ O projeto gera dois executáveis independentes (compatíveis com **UTF-8** e int
 O aplicativo possui **duas abas** e exige **execução como Administrador** + **Senha do Dia** para abrir a interface gráfica (execuções agendadas em segundo plano com `--background` não exibem janela e não exigem senha).
 
 ### 2.1 Aba `Backup e Serviço`
-- **Status do Serviço de Backup:** LED indicador (**Verde** = `Em execução`, **Vermelho** = `Parado`) e botões **`Iniciar (F3)`** e **`Parar`**.
+- **Serviço Windows de Backup (nativo no próprio `.exe`, `--service`):**
+  - LED indicador (**Verde** = `Em execução`, **Âmbar** = `Parado`, **Cinza** = `Não instalado`).
+  - Campo editável **Nome do Serviço** (padrão: **`AutoBackupSyndPonto`**; para renomear após instalado, clique em `Remover`, altere o nome e clique em `Iniciar (F3)`).
+  - Descrição no `services.msc`: *`Serviço automático de backup e proteção do banco de dados do sistema SyndPonto.`*
+  - Botões **`Iniciar (F3)`** (instala/atualiza e inicia o serviço, removendo tarefas antigas do Agendador para evitar duplicidade), **`Parar`** e **`Remover`**.
 - **Configurações do Backup:**
   - **Pastas do Backup:** exibe automaticamente quais pastas foram encontradas na raiz (`BD`, `ServidorNotaFiscal`, `Relatorio`).
   - **Pasta de Destino:** diretório local onde os arquivos `.zip` serão gravados.
@@ -162,7 +166,8 @@ Do cliente, o app usa apenas o que já existe na instalação do **SyndPonto / F
 | `uDropbox.pas` | Upload em *chunks* de 4 MB, renovação OAuth2 e rotação dos 3 backups mais recentes por CNPJ. |
 | `uConfig.pas` | Leitura/gravação de `BKPAGENDA.INI`, `BKPAUTOMATICO.INI` e ACL restrita. |
 | `uSecrets.pas` / `uSecretsLocal.inc` | Carregamento de credenciais (DPAPI → embutidas → `.env`). |
-| `uTaskScheduler.pas` / `uBackgroundJob.pas` | Agendamento Windows (`--background`) e execução silenciosa. |
+| `uWindowsService.pas` | Serviço Windows nativo (`Winapi.WinSvc`, `--service`), instalação/remoção e loop de agendamento. |
+| `uTaskScheduler.pas` / `uBackgroundJob.pas` | Limpeza de tarefas legadas do Agendador e execução headless (`RunBackgroundJob`). |
 | `uProcessRunner.pas` | Execução segura de subprocessos com *timeout* e saída limitada (64 KB). |
 | `uDpapi.pas` / `uMutex.pas` / `uLogger.pas` | Criptografia Windows DPAPI, trava de instância única e logs. |
 | `embed_secrets.py` | Utilitário local para gerar `uSecretsLocal.inc` (Firebird + Dropbox OAuth2). |

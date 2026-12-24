@@ -130,17 +130,22 @@ type
     FCardBkpSvc: TCardPanel;
     FLedBkpSvc: TShape;
     FLblBkpSvcState: TLabel;
+    FEdtServiceName: TEdit;
     FBtnStartService: TUiButton;
     FBtnStopService: TUiButton;
+    FBtnRemoveService: TUiButton;
 
     FLblFoldersInfo: TLabel;
     FEdtDestPath: TEdit;
+    FBtnBrowseDest: TUiButton;
     FCmbVolume: TComboBox;
     FEdtInitDelay: TEdit;
     FEdtRetention: TEdit;
     FEdtGbakPath: TEdit;
+    FBtnBrowseGbak: TUiButton;
     FDayChecks: array[0..6] of TCheckBox;
     FTimeChecks: array[0..23] of TCheckBox;
+    FLblLastBackup: TLabel;
     FBtnRefresh: TUiButton;
     FBtnRunBackup: TUiButton;
 
@@ -167,6 +172,7 @@ type
     function EnsureDbCredentials(out ADbUser, ADbPass: string): Boolean;
     procedure UpdateStatus(const AText: string; AColor: TColor);
     procedure ToggleScheduleControls(AEnabled: Boolean);
+    procedure UpdateLastBackupLabel;
     procedure CheckServiceStatus;
 
     procedure OnTabClick(Sender: TObject);
@@ -180,6 +186,7 @@ type
     procedure OnValidateRestoreSrc(Sender: TObject);
     procedure OnStartService(Sender: TObject);
     procedure OnStopService(Sender: TObject);
+    procedure OnRemoveService(Sender: TObject);
     procedure OnRunManualBackup(Sender: TObject);
     procedure OnRunManualRestore(Sender: TObject);
   protected
@@ -197,7 +204,8 @@ uses
   uSecrets,
   uVolumeHelper,
   uBackupEngine,
-  uTaskScheduler,
+  uServiceManager,
+  uWindowsService,
   uLoginForm;
 
 type
@@ -1139,26 +1147,47 @@ begin
   SwitchPage(TComponent(Sender).Tag);
 end;
 
+procedure TMainForm.UpdateLastBackupLabel;
+var
+  St: TAutoState;
+begin
+  St := LoadAutoState;
+  if Trim(St.DtHoraExecBackupAuto) <> '' then
+    FLblLastBackup.Caption := 'Último backup: ' + St.DtHoraExecBackupAuto
+  else if Trim(St.DataUltimoBkp) <> '' then
+    FLblLastBackup.Caption := 'Último backup: ' + St.DataUltimoBkp
+  else
+    FLblLastBackup.Caption := 'Último backup: nenhum registrado';
+end;
+
 procedure TMainForm.BuildBackupTab;
 var
   Pg: TPanel;
   CardCfg, CardDays, CardTimes, CardActions: TCardPanel;
-  BtnBrowseDest, BtnBrowseGbak: TUiButton;
   I, Col, Row: Integer;
 begin
   Pg := FPages[0];
 
-  // 1. Card principal do Serviço de Backup (limpo, sem detalhes internos do Windows)
-  FCardBkpSvc := TCardPanel.CreateCard(Self, Pg, 20, 16, ClientWidth - 40, 68, True);
-  FLedBkpSvc := CreateLed(FCardBkpSvc, 20, 27, 14);
-  MakeLabel(FCardBkpSvc, 42, 13, 280, 22, 'Serviço de Backup', 11, True, CLR_TEXT);
-  FLblBkpSvcState := MakeLabel(FCardBkpSvc, 42, 36, 280, 18, 'Verificando...', 9, True, CLR_MUTED);
+  // 1. Card principal do Serviço Windows de Backup (nome editável, padrão AutoBackupSyndPonto)
+  FCardBkpSvc := TCardPanel.CreateCard(Self, Pg, 20, 16, ClientWidth - 40, 72, True);
+  FLedBkpSvc := CreateLed(FCardBkpSvc, 20, 29, 14);
+  MakeLabel(FCardBkpSvc, 42, 14, 156, 22, 'Serviço de Backup', 11, True, CLR_TEXT);
+  FLblBkpSvcState := MakeLabel(FCardBkpSvc, 42, 38, 156, 18, 'Verificando...', 9, True, CLR_MUTED);
 
-  FBtnStartService := TUiButton.CreateStyled(Self, FCardBkpSvc, 536, 18, 118, 32, 'Iniciar (F3)', CLR_GREEN, CLR_GREEN_HOVER, clWhite, clNone);
+  MakeLabel(FCardBkpSvc, 206, 13, 180, 16, 'NOME DO SERVIÇO', 7, True, CLR_MUTED);
+  FEdtServiceName := TEdit.Create(FCardBkpSvc);
+  FEdtServiceName.Parent := FCardBkpSvc;
+  FEdtServiceName.Left := 206; FEdtServiceName.Top := 31; FEdtServiceName.Width := 224; FEdtServiceName.Height := 25;
+  FEdtServiceName.Text := DEFAULT_BACKUP_SERVICE_NAME;
+
+  FBtnStartService := TUiButton.CreateStyled(Self, FCardBkpSvc, 444, 20, 114, 32, 'Iniciar (F3)', CLR_GREEN, CLR_GREEN_HOVER, clWhite, clNone);
   FBtnStartService.OnClick := OnStartService;
 
-  FBtnStopService := TUiButton.CreateStyled(Self, FCardBkpSvc, 662, 18, 102, 32, 'Parar', CLR_AMBER, CLR_AMBER_HOVER, clWhite, clNone);
+  FBtnStopService := TUiButton.CreateStyled(Self, FCardBkpSvc, 566, 20, 96, 32, 'Parar', CLR_AMBER, CLR_AMBER_HOVER, clWhite, clNone);
   FBtnStopService.OnClick := OnStopService;
+
+  FBtnRemoveService := TUiButton.CreateStyled(Self, FCardBkpSvc, 670, 20, 94, 32, 'Remover', CLR_NEUTRAL_BG, $00EFEFFD, CLR_RED, CLR_BORDER);
+  FBtnRemoveService.OnClick := OnRemoveService;
 
   // 2. Card de configurações de pasta/gbak (sem seleção Interna/Externa)
   CardCfg := TCardPanel.CreateCard(Self, Pg, 20, 96, ClientWidth - 40, 134, False);
@@ -1171,8 +1200,8 @@ begin
   FEdtDestPath.Left := 148; FEdtDestPath.Top := 40; FEdtDestPath.Width := 512; FEdtDestPath.Height := 25;
   FEdtDestPath.OnExit := OnDestExit;
 
-  BtnBrowseDest := TUiButton.CreateStyled(Self, CardCfg, 670, 38, 94, 28, 'Procurar...', CLR_NEUTRAL_BG, CLR_NEUTRAL_HOV, CLR_TEXT, CLR_BORDER);
-  BtnBrowseDest.OnClick := OnBrowseDest;
+  FBtnBrowseDest := TUiButton.CreateStyled(Self, CardCfg, 670, 38, 94, 28, 'Procurar...', CLR_NEUTRAL_BG, CLR_NEUTRAL_HOV, CLR_TEXT, CLR_BORDER);
+  FBtnBrowseDest.OnClick := OnBrowseDest;
 
   MakeLabel(CardCfg, 16, 73, 128, 22, 'Volume:', 9, True, CLR_TEXT);
   FCmbVolume := TComboBox.Create(CardCfg);
@@ -1200,8 +1229,8 @@ begin
   FEdtGbakPath.Parent := CardCfg;
   FEdtGbakPath.Left := 148; FEdtGbakPath.Top := 102; FEdtGbakPath.Width := 512; FEdtGbakPath.Height := 25;
 
-  BtnBrowseGbak := TUiButton.CreateStyled(Self, CardCfg, 670, 100, 94, 28, 'Procurar...', CLR_NEUTRAL_BG, CLR_NEUTRAL_HOV, CLR_TEXT, CLR_BORDER);
-  BtnBrowseGbak.OnClick := OnBrowseGbak;
+  FBtnBrowseGbak := TUiButton.CreateStyled(Self, CardCfg, 670, 100, 94, 28, 'Procurar...', CLR_NEUTRAL_BG, CLR_NEUTRAL_HOV, CLR_TEXT, CLR_BORDER);
+  FBtnBrowseGbak.OnClick := OnBrowseGbak;
 
   // 3. Dias da semana
   CardDays := TCardPanel.CreateCard(Self, Pg, 20, 240, 204, 174, False);
@@ -1233,8 +1262,11 @@ begin
 
   // 5. Barra inferior de ações
   CardActions := TCardPanel.CreateCard(Self, Pg, 20, 424, ClientWidth - 40, 48, False);
-  FBtnRefresh := TUiButton.CreateStyled(Self, CardActions, 14, 8, 150, 32, 'Atualizar (F5)', CLR_NEUTRAL_BG, CLR_NEUTRAL_HOV, CLR_TEXT, CLR_BORDER);
+  FBtnRefresh := TUiButton.CreateStyled(Self, CardActions, 14, 8, 138, 32, 'Atualizar (F5)', CLR_NEUTRAL_BG, CLR_NEUTRAL_HOV, CLR_TEXT, CLR_BORDER);
   FBtnRefresh.OnClick := OnRefreshClick;
+
+  FLblLastBackup := MakeLabel(CardActions, 166, 8, 356, 32, 'Último backup: --', 8, False, CLR_MUTED);
+  FLblLastBackup.Alignment := taCenter;
 
   FBtnRunBackup := TUiButton.CreateStyled(Self, CardActions, 536, 8, 228, 32, 'Fazer Backup Agora', CLR_BRAND, CLR_BRAND_HOVER, clWhite, clNone);
   FBtnRunBackup.OnClick := OnRunManualBackup;
@@ -1283,6 +1315,7 @@ var
   I: Integer;
 begin
   FLblFoldersInfo.Caption := GetBackupFoldersSummary(GetDefaultSystemDir);
+  FEdtServiceName.Text := LoadBackupServiceName;
   FEdtDestPath.Text := FCfg.DestPath;
   FCmbVolume.ItemIndex := VolumeCodeToIndex(FCfg.VolumeOption);
   FEdtInitDelay.Text := IntToStr(FCfg.IniciarBackupSeg);
@@ -1293,6 +1326,7 @@ begin
     FDayChecks[I].Checked := FCfg.DiasMarcados[I];
   for I := 0 to 23 do
     FTimeChecks[I].Checked := FCfg.HorariosMarcados[I];
+  UpdateLastBackupLabel;
 end;
 
 procedure TMainForm.ReadControlsToConfig(out ACfg: TAppConfig);
@@ -1436,6 +1470,13 @@ procedure TMainForm.ToggleScheduleControls(AEnabled: Boolean);
 var
   I: Integer;
 begin
+  FEdtDestPath.Enabled := AEnabled;
+  FBtnBrowseDest.Enabled := AEnabled;
+  FCmbVolume.Enabled := AEnabled;
+  FEdtInitDelay.Enabled := AEnabled;
+  FEdtRetention.Enabled := AEnabled;
+  FEdtGbakPath.Enabled := AEnabled;
+  FBtnBrowseGbak.Enabled := AEnabled;
   for I := 0 to 6 do
     FDayChecks[I].Enabled := AEnabled;
   for I := 0 to 23 do
@@ -1444,29 +1485,73 @@ begin
 end;
 
 procedure TMainForm.CheckServiceStatus;
+var
+  SvcName: string;
+  State: TServiceRunState;
 begin
-  if IsServiceActive(GetInstancePrefix) then
+  SvcName := Trim(FEdtServiceName.Text);
+  if SvcName = '' then
   begin
-    FCardBkpSvc.AccentColor := CLR_GREEN;
-    FLedBkpSvc.Brush.Color := CLR_GREEN;
-    FLblBkpSvcState.Caption := 'Em execução';
-    FLblBkpSvcState.Font.Color := CLR_GREEN;
-    FBtnStartService.Enabled := False;
-    FBtnStopService.Enabled := True;
-    UpdateStatus('Serviço de Backup Iniciado', CLR_GREEN);
-    ToggleScheduleControls(False);
-  end
-  else
-  begin
-    FCardBkpSvc.AccentColor := CLR_RED;
-    FLedBkpSvc.Brush.Color := CLR_RED;
-    FLblBkpSvcState.Caption := 'Parado';
-    FLblBkpSvcState.Font.Color := CLR_RED;
-    FBtnStartService.Enabled := True;
-    FBtnStopService.Enabled := False;
-    UpdateStatus('Serviço de Backup Parado', CLR_RED);
-    ToggleScheduleControls(True);
+    SvcName := LoadBackupServiceName;
+    FEdtServiceName.Text := SvcName;
   end;
+
+  State := QueryBackupServiceState(SvcName);
+  case State of
+    srsRunning:
+      begin
+        FCardBkpSvc.AccentColor := CLR_GREEN;
+        FLedBkpSvc.Brush.Color := CLR_GREEN;
+        FLblBkpSvcState.Caption := 'Em execução';
+        FLblBkpSvcState.Font.Color := CLR_GREEN;
+        FEdtServiceName.Enabled := False;
+        FBtnStartService.Enabled := False;
+        FBtnStopService.Enabled := True;
+        FBtnRemoveService.Enabled := True;
+        UpdateStatus('Serviço em execução — pare o serviço para alterar', CLR_GREEN);
+        ToggleScheduleControls(False);
+      end;
+    srsStopped:
+      begin
+        FCardBkpSvc.AccentColor := CLR_AMBER;
+        FLedBkpSvc.Brush.Color := CLR_AMBER;
+        FLblBkpSvcState.Caption := 'Parado';
+        FLblBkpSvcState.Font.Color := CLR_AMBER;
+        FEdtServiceName.Enabled := False;
+        FBtnStartService.Enabled := True;
+        FBtnStopService.Enabled := False;
+        FBtnRemoveService.Enabled := True;
+        UpdateStatus('Serviço "' + SvcName + '" parado', CLR_AMBER);
+        ToggleScheduleControls(True);
+      end;
+    srsPending:
+      begin
+        FCardBkpSvc.AccentColor := CLR_AMBER;
+        FLedBkpSvc.Brush.Color := CLR_AMBER;
+        FLblBkpSvcState.Caption := 'Em transição...';
+        FLblBkpSvcState.Font.Color := CLR_AMBER;
+        FEdtServiceName.Enabled := False;
+        FBtnStartService.Enabled := False;
+        FBtnStopService.Enabled := False;
+        FBtnRemoveService.Enabled := False;
+        UpdateStatus('Serviço "' + SvcName + '" em transição...', CLR_AMBER);
+        ToggleScheduleControls(False);
+      end;
+  else
+    begin
+      FCardBkpSvc.AccentColor := $00B5ABA2;
+      FLedBkpSvc.Brush.Color := $00B5ABA2;
+      FLblBkpSvcState.Caption := 'Não instalado';
+      FLblBkpSvcState.Font.Color := CLR_MUTED;
+      FEdtServiceName.Enabled := True;
+      FBtnStartService.Enabled := True;
+      FBtnStopService.Enabled := False;
+      FBtnRemoveService.Enabled := False;
+      UpdateStatus('Serviço de Backup não instalado', CLR_MUTED);
+      ToggleScheduleControls(True);
+    end;
+  end;
+  UpdateLastBackupLabel;
 end;
 
 procedure TMainForm.OnBrowseDest(Sender: TObject);
@@ -1572,54 +1657,130 @@ end;
 
 procedure TMainForm.OnStartService(Sender: TObject);
 var
-  I: Integer;
-  DaysXml, Err: string;
-  Times: TList<string>;
+  SvcName, NameErr: string;
 begin
+  if FBusy then Exit;
+
+  SvcName := Trim(FEdtServiceName.Text);
+  if not ValidateBackupServiceName(SvcName, NameErr) then
+  begin
+    TStyledDialogHelper.Show(Self, sdkWarning, 'Nome de Serviço Inválido', 'Verifique o nome informado.', NameErr);
+    Exit;
+  end;
+
   if not ValidateSelections then
     Exit;
 
   ReadControlsToConfig(FCfg);
   SaveAppConfig(FCfg);
+  SaveBackupServiceName(SvcName);
 
-  DaysXml := '';
-  for I := 0 to 6 do
-    if FDayChecks[I].Checked then
+  FBusy := True;
+  FBtnStartService.Enabled := False;
+  FBtnStopService.Enabled := False;
+  FBtnRemoveService.Enabled := False;
+  UpdateStatus('Instalando / iniciando serviço "' + SvcName + '"...', CLR_BRAND);
+
+  TThread.CreateAnonymousThread(
+    procedure
+    var
+      Ok: Boolean;
+      Msg: string;
     begin
-      if DaysXml <> '' then
-        DaysXml := DaysXml + sLineBreak + '          ';
-      DaysXml := DaysXml + DAY_XML_TAGS[I];
-    end;
-
-  Times := TList<string>.Create;
-  try
-    for I := 0 to 23 do
-      if FTimeChecks[I].Checked then
-        Times.Add(Format('%.2d:00', [I]));
-
-    if ApplyWindowsSchedule(GetInstancePrefix, DaysXml, Times.ToArray, Err) then
-    begin
-      LogEvent('Serviço de backup iniciado.', 'INFO');
-      TStyledDialogHelper.Show(Self, sdkSuccess, 'Serviço Iniciado!', 'O backup automático está ativo.', 'Os horários selecionados foram salvos e o serviço está em execução.');
+      Ok := InstallAndStartBackupService(SvcName, Msg);
+      TThread.Queue(nil,
+        procedure
+        begin
+          FBusy := False;
+          CheckServiceStatus;
+          if Ok then
+            TStyledDialogHelper.Show(Self, sdkSuccess, 'Serviço Iniciado!', 'O serviço Windows está em execução.', Msg)
+          else
+            TStyledDialogHelper.Show(Self, sdkError, 'Erro ao Iniciar', 'Não foi possível instalar ou iniciar o serviço.', Msg);
+        end
+      );
     end
-    else
-      TStyledDialogHelper.Show(Self, sdkError, 'Erro ao Iniciar', 'Não foi possível ativar o serviço de backup.', Err);
-  finally
-    Times.Free;
-  end;
-
-  CheckServiceStatus;
+  ).Start;
 end;
 
 procedure TMainForm.OnStopService(Sender: TObject);
 var
-  Prefix: string;
+  SvcName: string;
 begin
-  Prefix := GetInstancePrefix;
-  RemoveWindowsSchedules(Prefix);
-  CheckServiceStatus;
-  LogEvent('Serviço de backup parado pelo usuário.', 'INFO');
-  TStyledDialogHelper.Show(Self, sdkInfo, 'Serviço Parado', 'O backup automático foi desativado.', 'Você pode reativá-lo a qualquer momento clicando em Iniciar (F3).');
+  if FBusy then Exit;
+  SvcName := Trim(FEdtServiceName.Text);
+  if SvcName = '' then
+    SvcName := LoadBackupServiceName;
+
+  FBusy := True;
+  FBtnStartService.Enabled := False;
+  FBtnStopService.Enabled := False;
+  FBtnRemoveService.Enabled := False;
+  UpdateStatus('Parando serviço "' + SvcName + '"...', CLR_BRAND);
+
+  TThread.CreateAnonymousThread(
+    procedure
+    var
+      Ok: Boolean;
+      Msg: string;
+    begin
+      Ok := StopBackupService(SvcName, Msg);
+      TThread.Queue(nil,
+        procedure
+        begin
+          FBusy := False;
+          CheckServiceStatus;
+          if Ok then
+            TStyledDialogHelper.Show(Self, sdkInfo, 'Serviço Parado', 'O serviço foi interrompido com segurança.', Msg)
+          else
+            TStyledDialogHelper.Show(Self, sdkError, 'Erro ao Parar', 'Não foi possível parar o serviço.', Msg);
+        end
+      );
+    end
+  ).Start;
+end;
+
+procedure TMainForm.OnRemoveService(Sender: TObject);
+var
+  SvcName: string;
+begin
+  if FBusy then Exit;
+  SvcName := Trim(FEdtServiceName.Text);
+  if SvcName = '' then
+    SvcName := LoadBackupServiceName;
+
+  if MessageDlg(
+       Format('Remover o serviço "%s" do Windows?' + sLineBreak + 'Você poderá alterar o nome e reinstalar depois.', [SvcName]),
+       mtConfirmation, [mbYes, mbNo], 0
+     ) <> mrYes then
+    Exit;
+
+  FBusy := True;
+  FBtnStartService.Enabled := False;
+  FBtnStopService.Enabled := False;
+  FBtnRemoveService.Enabled := False;
+  UpdateStatus('Removendo serviço "' + SvcName + '"...', CLR_BRAND);
+
+  TThread.CreateAnonymousThread(
+    procedure
+    var
+      Ok: Boolean;
+      Msg: string;
+    begin
+      Ok := UninstallBackupService(SvcName, Msg);
+      TThread.Queue(nil,
+        procedure
+        begin
+          FBusy := False;
+          CheckServiceStatus;
+          if Ok then
+            TStyledDialogHelper.Show(Self, sdkInfo, 'Serviço Removido', 'O serviço foi removido do Windows.', Msg)
+          else
+            TStyledDialogHelper.Show(Self, sdkError, 'Erro ao Remover', 'Não foi possível remover o serviço.', Msg);
+        end
+      );
+    end
+  ).Start;
 end;
 
 procedure TMainForm.OnRunManualBackup(Sender: TObject);
@@ -1632,7 +1793,6 @@ begin
   if not EnsureDbCredentials(DbUser, DbPass) then Exit;
 
   ReadControlsToConfig(CfgSnap);
-  TriggerImmediateBackupMarker;
   Prefix := GetInstancePrefix;
 
   FBusy := True;
@@ -1674,6 +1834,7 @@ begin
           end
           else if Ok then
           begin
+            UpdateLastBackupLabel;
             UpdateStatus('Backup concluído: ' + FormatDateTime('hh:nn:ss', Now), CLR_GREEN);
             LogEvent('Backup manual concluído: ' + Msg, 'SUCESSO');
             TStyledDialogHelper.Show(Self, sdkSuccess, 'Backup Concluído!', 'Cópia de segurança verificada com sucesso.', Msg);

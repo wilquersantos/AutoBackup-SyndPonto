@@ -23,18 +23,44 @@ uses
   uBackupEngine in 'uBackupEngine.pas',
   uTaskScheduler in 'uTaskScheduler.pas',
   uBackgroundJob in 'uBackgroundJob.pas',
+  uWindowsService in 'uWindowsService.pas',
   uLoginForm in 'uLoginForm.pas',
   uMainForm in 'uMainForm.pas';
 
 function IsUserAnAdmin: BOOL; stdcall; external 'shell32.dll' name 'IsUserAnAdmin';
 
+function HasCmdFlag(const AName: string): Boolean;
+var
+  I: Integer;
+  Arg: string;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    Arg := ParamStr(I);
+    if SameText(Arg, '--' + AName) or
+       SameText(Arg, '-' + AName) or
+       SameText(Arg, '/' + AName) then
+      Exit(True);
+  end;
+end;
+
 var
   MainFrm: TMainForm;
   AppIconHandle: HICON;
 begin
-  // Caminho rápido para execução via Agendador de Tarefas (--background):
+  // Caminho rápido para execução como Serviço Windows (--service / -service / /service):
   // não inicializa VCL, não abre janelas e NÃO exige Senha do Dia.
-  if FindCmdLineSwitch('background', ['-', '/'], True) then
+  // OBS: FindCmdLineSwitch não reconhece prefixo duplo ('--'), por isso usamos HasCmdFlag.
+  if HasCmdFlag('service') then
+  begin
+    RunWindowsBackupService;
+    Exit;
+  end;
+
+  // Caminho rápido para execução via Agendador de Tarefas legado (--background / -background / /background):
+  // não inicializa VCL, não abre janelas e NÃO exige Senha do Dia.
+  if HasCmdFlag('background') then
   begin
     RunBackgroundJob;
     Exit;
