@@ -67,6 +67,7 @@ constructor TLoginForm.CreateDialog(
 var
   Hdr, Accent, Card: TPanel;
   LblBrand: TLabel;
+  LblCredit: TLabel;
 begin
   inherited CreateNew(nil);
   FMaxAttempts := AMaxAttempts;
@@ -79,7 +80,7 @@ begin
   Position := poScreenCenter;
   FormStyle := fsStayOnTop;
   ClientWidth := 400;
-  ClientHeight := 240;
+  ClientHeight := 260;
   Color := CLR_BG;
   Font.Name := 'Segoe UI';
   Font.Size := 9;
@@ -172,6 +173,17 @@ begin
   FRetryTimer.Enabled := False;
   FRetryTimer.Interval := 1500;
   FRetryTimer.OnTimer := OnRetryTimer;
+
+  LblCredit := TLabel.Create(Self);
+  LblCredit.Parent := Self;
+  LblCredit.Left := 20; LblCredit.Top := 230;
+  LblCredit.Width := ClientWidth - 40; LblCredit.Height := 18;
+  LblCredit.AutoSize := False;
+  LblCredit.Alignment := taCenter;
+  LblCredit.Layout := tlCenter;
+  LblCredit.Font.Size := 8;
+  LblCredit.Font.Color := $007C6D62;
+  LblCredit.Caption := 'AutoBackup v1.0.3  •  By: Wilquer Santos';
 
   ActiveControl := FEdtPassword;
 end;

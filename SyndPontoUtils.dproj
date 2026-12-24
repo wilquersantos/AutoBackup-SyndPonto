@@ -106,6 +106,7 @@
         <DCCReference Include="uTaskScheduler.pas"/>
         <DCCReference Include="uBackgroundJob.pas"/>
         <DCCReference Include="uWindowsService.pas"/>
+        <DCCReference Include="uUpdater.pas"/>
         <DCCReference Include="uLoginForm.pas"/>
         <DCCReference Include="uMainForm.pas"/>
         <BuildConfiguration Include="Base">

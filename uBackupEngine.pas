@@ -260,10 +260,20 @@ begin
       end;
 
       try
-        Qry.SQL.Text := 'SELECT FIRST 1 * FROM VERSAO_SISTEMA';
-        Qry.Open;
-        if not Qry.IsEmpty and (Qry.FindField('VERSAO') <> nil) then
-          AVersao := Trim(Qry.FieldByName('VERSAO').AsString);
+        Qry.SQL.Text := 'SELECT FIRST 1 * FROM VERSAO_SISTEMA ORDER BY ID_VERSAO_SISTEMA DESC';
+        try
+          Qry.Open;
+        except
+          Qry.SQL.Text := 'SELECT FIRST 1 * FROM VERSAO_SISTEMA';
+          Qry.Open;
+        end;
+        if not Qry.IsEmpty then
+        begin
+          if Qry.FindField('VERSAO_SISTEMA') <> nil then
+            AVersao := Trim(Qry.FieldByName('VERSAO_SISTEMA').AsString)
+          else if Qry.FindField('VERSAO') <> nil then
+            AVersao := Trim(Qry.FieldByName('VERSAO').AsString);
+        end;
         Qry.Close;
       except
       end;
@@ -280,8 +290,9 @@ begin
 
       if (NomeFantasia <> '') or (ACnpj <> '') or (AVersao <> '') then
         AInfoText := Format(
-          'EMPRESA=%s%sCNPJ=%s%sVERSAO_SISTEMA=%s%sDATA_BACKUP=%s%s',
+          'SISTEMA=SyndPonto%sEMPRESA=%s%sCNPJ=%s%sVERSAO_SISTEMA=%s%sDATA_BACKUP=%s%s',
           [
+            sLineBreak,
             NomeFantasia, sLineBreak,
             ACnpj, sLineBreak,
             AVersao, sLineBreak,
@@ -321,6 +332,7 @@ begin
             'SET LIST ON;' + sLineBreak +
             'SELECT FIRST 1 ''META_CNPJ='' || COALESCE(CNPJ, '''') FROM EMPRESA;' + sLineBreak +
             'SELECT FIRST 1 ''META_NOME='' || COALESCE(NOME_FANTASIA, '''') FROM EMPRESA;' + sLineBreak +
+            'SELECT FIRST 1 ''META_VERSAO='' || COALESCE(VERSAO_SISTEMA, '''') FROM VERSAO_SISTEMA ORDER BY ID_VERSAO_SISTEMA DESC;' + sLineBreak +
             'EXIT;' + sLineBreak,
             TEncoding.ASCII
           );
@@ -345,6 +357,12 @@ begin
                 begin
                   NomeFantasia := Trim(Copy(CleanL, P + 10, MaxInt));
                   NomeFantasia := TRegEx.Replace(NomeFantasia, '[\\/*?:"<>|]', '').Replace(' ', '_');
+                end
+                else
+                begin
+                  P := Pos('META_VERSAO=', CleanL);
+                  if (P > 0) and (AVersao = '') then
+                    AVersao := Trim(Copy(CleanL, P + 12, MaxInt));
                 end;
               end;
             end;
@@ -352,9 +370,11 @@ begin
               ADbLabel := NomeFantasia + '_' + ACnpj
             else if ACnpj <> '' then
               ADbLabel := ACnpj;
-            if (AInfoText = '') and ((NomeFantasia <> '') or (ACnpj <> '')) then
-              AInfoText := Format('EMPRESA=%s%sCNPJ=%s%sDATA_BACKUP=%s%s', [
+            if (AInfoText = '') and ((NomeFantasia <> '') or (ACnpj <> '') or (AVersao <> '')) then
+              AInfoText := Format('SISTEMA=SyndPonto%sEMPRESA=%s%sCNPJ=%s%sVERSAO_SISTEMA=%s%sDATA_BACKUP=%s%s', [
+                sLineBreak,
                 NomeFantasia, sLineBreak, ACnpj, sLineBreak,
+                AVersao, sLineBreak,
                 FormatDateTime('dd/mm/yyyy hh:nn:ss', Now), sLineBreak
               ]);
           end;
@@ -678,6 +698,31 @@ begin
   AOk := True;
 end;
 
+procedure AddExternalFolderToZip(
+  AZip: TZipFile;
+  const ARootDir, AFolderPath: string;
+  var AAddedCount: Integer;
+  var ASkippedCount: Integer
+);
+var
+  RootFull, FolderFull, BasePrefix, FilePath, RelPath: string;
+  Files: TArray<string>;
+begin
+  if not TDirectory.Exists(AFolderPath) then
+    Exit;
+
+  RootFull := IncludeTrailingPathDelimiter(TPath.GetFullPath(ARootDir));
+  FolderFull := ExcludeTrailingPathDelimiter(TPath.GetFullPath(AFolderPath));
+  if not FolderFull.StartsWith(RootFull, True) then
+  begin
+    LogEvent(Format('Aviso: pasta extra fora do diretório do SyndPonto ignorada: "%s".', [AFolderPath]), 'WARN');
+    Exit;
+  end;
+
+  RelPath := FolderFull.Substring(Length(RootFull));
+  AddFolderRecursiveToZip(AZip, ARootDir, RelPath, '', False, AAddedCount, ASkippedCount);
+end;
+
 function PerformBackup(
   const ACfg: TAppConfig;
   const ADbUser, ADbPass: string;
@@ -731,6 +776,22 @@ begin
     end
     else if SameText(FolderName, 'BD') then
       LogEvent(Format('Aviso: pasta principal "BD" não encontrada em "%s".', [RootDir]), 'WARN');
+  end;
+
+  // Pastas extras adicionadas pelo usuário (+) — somente subpastas dentro da raiz do SyndPonto
+  var RootFullCheck := IncludeTrailingPathDelimiter(TPath.GetFullPath(RootDir));
+  var ExtraDirs := GetExtraFoldersList(ACfg.ExtraFolders);
+  for var ExtraDir in ExtraDirs do
+  begin
+    if not ExcludeTrailingPathDelimiter(TPath.GetFullPath(ExtraDir)).StartsWith(RootFullCheck, True) then
+      LogEvent(Format('Aviso: pasta extra ignorada (fora do diretório do SyndPonto): "%s".', [ExtraDir]), 'WARN')
+    else if not TDirectory.Exists(ExtraDir) then
+      LogEvent(Format('Aviso: pasta extra não encontrada: "%s".', [ExtraDir]), 'WARN')
+    else
+    begin
+      HasAnyFolder := True;
+      Inc(TotalEstBytes, CalculateDirSize(ExtraDir));
+    end;
   end;
 
   if not HasAnyFolder then
@@ -825,14 +886,18 @@ begin
     if DbLabel = '' then
       DbLabel := 'SyndPonto_' + GetInstancePrefix;
 
-    if MetaText <> '' then
-    begin
-      MetaFilePath := TPath.Combine(
-        TempWorkDir,
-        Format('Multiloja_%s.txt', [IfThen(Cnpj <> '', Cnpj, 'SYNDPONTO')])
+    // Arquivo informativo com a versão do sistema SyndPonto (substitui Multiloja_*.txt)
+    if MetaText = '' then
+      MetaText := Format(
+        'SISTEMA=SyndPonto%sEMPRESA=%s%sCNPJ=%s%sVERSAO_SISTEMA=nao_identificada%sDATA_BACKUP=%s%s',
+        [sLineBreak, DbLabel, sLineBreak, Cnpj, sLineBreak, sLineBreak, FormatDateTime('dd/mm/yyyy hh:nn:ss', Now), sLineBreak]
       );
-      TFile.WriteAllText(MetaFilePath, MetaText, TEncoding.UTF8);
-    end;
+
+    MetaFilePath := TPath.Combine(
+      TempWorkDir,
+      Format('Versao_SyndPonto%s.txt', [IfThen(Cnpj <> '', '_' + Cnpj, '')])
+    );
+    TFile.WriteAllText(MetaFilePath, MetaText, TEncoding.UTF8);
 
     State := LoadAutoState;
     Inc(State.BkpSequencial);
@@ -849,7 +914,7 @@ begin
       if TDirectory.Exists(TPath.Combine(TempWorkDir, 'FDB_OUT')) then
         AddFolderRecursiveToZip(Zip, TPath.Combine(TempWorkDir, 'FDB_OUT'), '', '', False, AddedCount, SkippedCount);
 
-      if (MetaText <> '') and TFile.Exists(MetaFilePath) then
+      if TFile.Exists(MetaFilePath) then
         AddFileToZipSafe(Zip, MetaFilePath, ExtractFileName(MetaFilePath), AddedCount, SkippedCount);
 
       AddFolderRecursiveToZip(Zip, RootDir, 'BD', '', True, AddedCount, SkippedCount);
@@ -857,11 +922,47 @@ begin
       AddFolderRecursiveToZip(Zip, RootDir, 'Relatorio', '', False, AddedCount, SkippedCount);
 
       for OptDir in OPTIONAL_BACKUP_DIRS do
-        if TDirectory.Exists(TPath.Combine(RootDir, OptDir)) then
+      begin
+        var OptFull := ExcludeTrailingPathDelimiter(TPath.GetFullPath(TPath.Combine(RootDir, OptDir)));
+        var IsInExtras := False;
+        for var ED in ExtraDirs do
+          if SameText(ExcludeTrailingPathDelimiter(TPath.GetFullPath(ED)), OptFull) then
+            IsInExtras := True;
+        if (not IsInExtras) and TDirectory.Exists(OptFull) then
           AddFolderRecursiveToZip(Zip, RootDir, OptDir, '', True, AddedCount, SkippedCount);
+      end;
 
       if TDirectory.Exists(TPath.Combine(RootDir, 'Debug')) then
         AddFolderRecursiveToZip(Zip, RootDir, 'Debug', '*.log', False, AddedCount, SkippedCount);
+
+      // Inclui pastas extras adicionadas pelo usuário (+) com contagem real de arquivos
+      for var ExtraDir in ExtraDirs do
+      begin
+        var ExtraFull := ExcludeTrailingPathDelimiter(TPath.GetFullPath(ExtraDir));
+        if not ExtraFull.StartsWith(RootFullCheck, True) then
+        begin
+          if FoundFolders <> '' then FoundFolders := FoundFolders + ', ';
+          FoundFolders := FoundFolders + ExtractFileName(ExtraFull) + ' (ignorada: fora da raiz)';
+          Continue;
+        end;
+        if not TDirectory.Exists(ExtraFull) then
+        begin
+          if FoundFolders <> '' then FoundFolders := FoundFolders + ', ';
+          FoundFolders := FoundFolders + ExtractFileName(ExtraFull) + ' (não encontrada)';
+          Continue;
+        end;
+        var BeforeAdd := AddedCount;
+        AddExternalFolderToZip(Zip, RootDir, ExtraFull, AddedCount, SkippedCount);
+        var Delta := AddedCount - BeforeAdd;
+        if FoundFolders <> '' then FoundFolders := FoundFolders + ', ';
+        if Delta > 0 then
+          FoundFolders := FoundFolders + Format('%s (%d arq.)', [ExtractFileName(ExtraFull), Delta])
+        else
+        begin
+          FoundFolders := FoundFolders + ExtractFileName(ExtraFull) + ' (vazia)';
+          LogEvent(Format('Aviso: pasta extra "%s" está vazia (0 arquivos adicionados).', [ExtraFull]), 'WARN');
+        end;
+      end;
     finally
       Zip.Free;
     end;

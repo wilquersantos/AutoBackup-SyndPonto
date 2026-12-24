@@ -28,7 +28,7 @@ O aplicativo possui **duas abas** e exige **execução como Administrador** + **
   - Descrição no `services.msc`: *`Serviço automático de backup e proteção do banco de dados do sistema SyndPonto.`*
   - Botões **`Iniciar (F3)`** (instala/atualiza e inicia o serviço, removendo tarefas antigas do Agendador para evitar duplicidade), **`Parar`** e **`Remover`**.
 - **Configurações do Backup:**
-  - **Pastas do Backup:** exibe automaticamente quais pastas foram encontradas na raiz (`BD`, `ServidorNotaFiscal`, `Relatorio`).
+  - **Pastas do Backup:** exibe automaticamente quais pastas padrão foram encontradas (`BD`, `ServidorNotaFiscal`, `Relatorio`), com botões **`+`** (adicionar pastas extras) e **`-`** (remover última pasta extra). Salvo em `PASTAS_EXTRAS` no `BKPAGENDA.INI`.
   - **Pasta de Destino:** diretório local onde os arquivos `.zip` serão gravados.
   - **Volume:** opção de volume (`Único`, `20 MB`, `10 MB`, `5 MB`, `1 MB`).
   - **Atraso (seg):** atraso inicial opcional.
@@ -73,7 +73,7 @@ Executado da mesma forma no modo **manual** e no modo **automático agendado (`-
    - Executa `gbak -backup -g -Z` usando credenciais em variáveis de ambiente (`ISC_USER` / `ISC_PASSWORD`, nunca expostas na linha de comando).
    - Confirma que o `.fbk` existe e tem tamanho `> 0` bytes.
 5. **Compactação e verificação estrutural:**
-   - Empacota `.fbk`, metadados (`Multiloja_<CNPJ>.txt`) e arquivos complementares em `.syn`.
+   - Empacota `.fbk`, arquivo de versão (`Versao_SyndPonto_<CNPJ>.txt` contendo `SISTEMA=SyndPonto`, `EMPRESA`, `CNPJ`, `VERSAO_SISTEMA` e `DATA_BACKUP`), pastas padrão e eventuais pastas extras (`+`) em `.syn`.
    - Renomeia para `<Nome>_<CNPJ>_<dd-mm-yyyy_hh-nn-ss>_BKP<seq>.zip`.
    - Valida o `.zip` com `TZipFile.IsValid` e confirma `FileCount > 0`.
 6. **Retenção local:** remove backups antigos conforme `Manter backups (dias)`.
@@ -170,4 +170,6 @@ Do cliente, o app usa apenas o que já existe na instalação do **SyndPonto / F
 | `uTaskScheduler.pas` / `uBackgroundJob.pas` | Limpeza de tarefas legadas do Agendador e execução headless (`RunBackgroundJob`). |
 | `uProcessRunner.pas` | Execução segura de subprocessos com *timeout* e saída limitada (64 KB). |
 | `uDpapi.pas` / `uMutex.pas` / `uLogger.pas` | Criptografia Windows DPAPI, trava de instância única e logs. |
+| `uUpdater.pas` | Auto-atualização privada via Dropbox (`/BackupSyndPonto/_Atualizacao/`) com validação SHA-256 e troca segura do `.exe` + reinício do serviço. |
+| `publish_update.py` | Utilitário local para gerar `version.json` (com SHA-256) e publicar Win32/Win64 no Dropbox. |
 | `embed_secrets.py` | Utilitário local para gerar `uSecretsLocal.inc` (Firebird + Dropbox OAuth2). |

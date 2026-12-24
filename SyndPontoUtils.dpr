@@ -24,6 +24,7 @@ uses
   uTaskScheduler in 'uTaskScheduler.pas',
   uBackgroundJob in 'uBackgroundJob.pas',
   uWindowsService in 'uWindowsService.pas',
+  uUpdater in 'uUpdater.pas',
   uLoginForm in 'uLoginForm.pas',
   uMainForm in 'uMainForm.pas';
 

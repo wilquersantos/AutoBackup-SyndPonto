@@ -38,6 +38,7 @@ type
     NomeVolumeUnidade: string;   // NOME_VOLUME_UNIDADE (mountvol X: /L)
     NomeServico: string;         // NOME_SERVICO (sufixo)
     GbakPath: string;            // caminho gbak.exe (compatibilidade local)
+    ExtraFolders: string;        // PASTAS_EXTRAS (separadas por ';')
 
     // [DIAS] e [HORARIOS]
     DiasMarcados: array[0..6] of Boolean;
@@ -83,6 +84,7 @@ function DeriveServiceSuffix(const APath: string): string;
 function GetFullServiceName(const ANomeServico: string): string;
 function GetInstancePrefix: string;
 function GetBackupFoldersSummary(const ARootDir: string): string;
+function GetExtraFoldersList(const AExtraFolders: string): TArray<string>;
 function NormalizeDayKey(const ADayName: string): string;
 function DetectDefaultGbakPath(const ARootDir: string): string;
 function NormalizeDestPath(const APath: string): string;
@@ -241,6 +243,29 @@ begin
   end;
 end;
 
+function GetExtraFoldersList(const AExtraFolders: string): TArray<string>;
+var
+  Parts: TArray<string>;
+  Item, Clean: string;
+  Count: Integer;
+begin
+  SetLength(Result, 0);
+  if Trim(AExtraFolders) = '' then
+    Exit;
+  Parts := AExtraFolders.Split([';']);
+  Count := 0;
+  for Item in Parts do
+  begin
+    Clean := ExcludeTrailingPathDelimiter(Trim(Item));
+    if Clean <> '' then
+    begin
+      SetLength(Result, Count + 1);
+      Result[Count] := Clean;
+      Inc(Count);
+    end;
+  end;
+end;
+
 function DefaultConfig: TAppConfig;
 var
   I: Integer;
@@ -256,6 +281,7 @@ begin
   Result.NomeVolumeUnidade := '';
   Result.NomeServico := DeriveServiceSuffix(RootDir);
   Result.GbakPath := DetectDefaultGbakPath(RootDir);
+  Result.ExtraFolders := '';
 
   for I := 0 to 6 do
     Result.DiasMarcados[I] := False;
@@ -349,6 +375,7 @@ begin
       Result.NomeVolumeUnidade := Trim(Ini.ReadString('SYNDATA', 'NOME_VOLUME_UNIDADE', ''));
       Result.NomeServico := Trim(Ini.ReadString('SYNDATA', 'NOME_SERVICO', Result.NomeServico));
       Result.GbakPath := Trim(Ini.ReadString('SYNDATA', 'GBAK_PATH', Result.GbakPath));
+      Result.ExtraFolders := Trim(Ini.ReadString('SYNDATA', 'PASTAS_EXTRAS', ''));
 
       // [DIAS]
       for I := 0 to 6 do
@@ -431,6 +458,7 @@ begin
     Ini.WriteString('SYNDATA', 'NOME_VOLUME_UNIDADE', Trim(ACfg.NomeVolumeUnidade));
     Ini.WriteString('SYNDATA', 'NOME_SERVICO', Trim(ACfg.NomeServico));
     Ini.WriteString('SYNDATA', 'GBAK_PATH', Trim(ACfg.GbakPath));
+    Ini.WriteString('SYNDATA', 'PASTAS_EXTRAS', Trim(ACfg.ExtraFolders));
 
     // Recria [DIAS] e [HORARIOS] (seguindo regra de btnConfirmarClick)
     Ini.EraseSection('DIAS');

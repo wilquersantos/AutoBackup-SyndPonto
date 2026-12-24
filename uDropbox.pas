@@ -25,6 +25,7 @@ uses
 const
   DROPBOX_FOLDER_BACKUPS = '/BackupSyndPonto';
   DROPBOX_FOLDER_LOGS    = '/BackupSyndPonto/Logs';
+  DROPBOX_FOLDER_UPDATES = '/BackupSyndPonto/_Atualizacao';
 
 function UploadToDropbox(
   const AFilePath: string;
@@ -32,6 +33,18 @@ function UploadToDropbox(
   const ADestFolder: string;
   ACleanOld: Boolean;
   out AMsg: string
+): Boolean;
+
+function DownloadDropboxText(
+  const ADropboxPath: string;
+  out AText: string;
+  out AError: string
+): Boolean;
+
+function DownloadFromDropbox(
+  const ADropboxPath: string;
+  const ALocalDestPath: string;
+  out AError: string
 ): Boolean;
 
 implementation
@@ -506,6 +519,137 @@ begin
   else
     AMsg := Format('Enviado para Dropbox (%s).', [ADestFolder]);
 
+  Result := True;
+end;
+
+function AcquireDropboxAccessToken(out AAccessToken, AError: string): Boolean;
+var
+  AppKey, AppSecret, RefreshToken: string;
+begin
+  Result := False;
+  AAccessToken := '';
+  AError := '';
+
+  if GetDropboxCredentials(AppKey, AppSecret, RefreshToken) then
+  begin
+    if not ExchangeRefreshToken(AppKey, AppSecret, RefreshToken, AAccessToken, AError) then
+      AError := 'Erro ao autenticar no Dropbox: ' + AError
+    else
+      Result := True;
+  end
+  else if GetDropboxAccessToken(AAccessToken) then
+    Result := True
+  else
+    AError := 'Dropbox não configurado.';
+end;
+
+function DownloadDropboxToStream(
+  const ADropboxPath: string;
+  AOutStream: TStream;
+  out AError: string
+): Boolean;
+var
+  AccessToken, ApiArg: string;
+  Http: THTTPClient;
+  EmptyReq: TMemoryStream;
+  Headers: TNetHeaders;
+  Resp: IHTTPResponse;
+begin
+  Result := False;
+  AError := '';
+
+  if not AcquireDropboxAccessToken(AccessToken, AError) then
+    Exit;
+
+  Http := CreateHttpClient;
+  Http.ContentType := '';
+  EmptyReq := TMemoryStream.Create;
+  try
+    try
+      ApiArg := Format('{"path":"%s"}', [ADropboxPath]);
+      SetLength(Headers, 2);
+      Headers[0] := TNameValuePair.Create('Authorization', 'Bearer ' + AccessToken);
+      Headers[1] := TNameValuePair.Create('Dropbox-API-Arg', ApiArg);
+
+      Resp := Http.Post('https://content.dropboxapi.com/2/files/download', EmptyReq, AOutStream, Headers);
+      if (Resp.StatusCode >= 200) and (Resp.StatusCode < 300) then
+        Exit(True);
+
+      if Resp.StatusCode = 409 then
+        AError := 'Arquivo de atualização não encontrado no Dropbox.'
+      else
+        AError := Format('HTTP %d ao baixar do Dropbox.', [Resp.StatusCode]);
+    except
+      on E: Exception do
+        AError := E.Message;
+    end;
+  finally
+    EmptyReq.Free;
+    Http.Free;
+  end;
+end;
+
+function DownloadDropboxText(
+  const ADropboxPath: string;
+  out AText: string;
+  out AError: string
+): Boolean;
+var
+  Mem: TMemoryStream;
+  Bytes: TBytes;
+begin
+  Result := False;
+  AText := '';
+  AError := '';
+
+  Mem := TMemoryStream.Create;
+  try
+    if not DownloadDropboxToStream(ADropboxPath, Mem, AError) then
+      Exit;
+    if Mem.Size > 0 then
+    begin
+      SetLength(Bytes, Mem.Size);
+      Mem.Position := 0;
+      Mem.ReadBuffer(Bytes[0], Mem.Size);
+      AText := TEncoding.UTF8.GetString(Bytes);
+    end;
+    Result := True;
+  finally
+    Mem.Free;
+  end;
+end;
+
+function DownloadFromDropbox(
+  const ADropboxPath: string;
+  const ALocalDestPath: string;
+  out AError: string
+): Boolean;
+var
+  TempPart, DestDir: string;
+  FS: TFileStream;
+begin
+  Result := False;
+  AError := '';
+
+  DestDir := ExtractFileDir(ALocalDestPath);
+  if (DestDir <> '') and not TDirectory.Exists(DestDir) then
+    TDirectory.CreateDirectory(DestDir);
+
+  TempPart := ALocalDestPath + '.part';
+  if TFile.Exists(TempPart) then
+    TFile.Delete(TempPart);
+
+  FS := TFileStream.Create(TempPart, fmCreate);
+  try
+    if not DownloadDropboxToStream(ADropboxPath, FS, AError) then
+      Exit;
+  finally
+    FS.Free;
+  end;
+
+  if TFile.Exists(ALocalDestPath) then
+    TFile.Delete(ALocalDestPath);
+  TFile.Move(TempPart, ALocalDestPath);
   Result := True;
 end;
 
