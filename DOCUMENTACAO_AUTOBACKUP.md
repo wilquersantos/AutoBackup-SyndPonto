@@ -171,5 +171,28 @@ Do cliente, o app usa apenas o que já existe na instalação do **SyndPonto / F
 | `uProcessRunner.pas` | Execução segura de subprocessos com *timeout* e saída limitada (64 KB). |
 | `uDpapi.pas` / `uMutex.pas` / `uLogger.pas` | Criptografia Windows DPAPI, trava de instância única e logs. |
 | `uUpdater.pas` | Auto-atualização privada via Dropbox (`/BackupSyndPonto/_Atualizacao/`) com validação SHA-256 e troca segura do `.exe` + reinício do serviço. |
-| `publish_update.py` | Utilitário local para gerar `version.json` (com SHA-256) e publicar Win32/Win64 no Dropbox. |
+| `publish_update.py` | Utilitário local para arquivar a versão anterior em `/BackupSyndPonto/_Atualizacao/Historico/AutoBackup_v<versao>.zip`, gerar `version.json` (com SHA-256) e publicar Win32/Win64 no Dropbox. |
 | `embed_secrets.py` | Utilitário local para gerar `uSecretsLocal.inc` (Firebird + Dropbox OAuth2). |
+
+---
+
+## 9. Publicação de Atualizações e Histórico no Dropbox
+
+Ao publicar uma nova versão com `publish_update.py`:
+
+```powershell
+cd "C:\Users\wilqu\Documents\SYNDATA APPS\SyndPontoUtils_Delphi"
+python publish_update.py --notes "Descrição das melhorias"
+```
+
+1. **Backup automático da versão anterior:** antes de sobrescrever `/BackupSyndPonto/_Atualizacao/`, o script baixa o `version.json` e os executáveis da versão atualmente publicada, compacta tudo em ZIP (validado com `testzip()`) e salva em:
+   ```text
+   /BackupSyndPonto/_Atualizacao/Historico/AutoBackup_v<versao_anterior>.zip
+   ```
+2. **Publicação segura:** envia `AutoBackup_32bits.exe`, `AutoBackup_64bits.exe` e, por último, `version.json` (com SHA-256 de ambos).
+3. **Flags úteis:**
+   - `--archive-only`: apenas arquiva em ZIP a versão atualmente publicada no Dropbox (sem enviar nova versão).
+   - `--no-archive`: publica sem arquivar a versão anterior.
+   - `--dry-run`: apenas gera `dist\version.json` localmente.
+
+> A subpasta `Historico/` não interfere no atualizador dos clientes (`uUpdater.pas`), que lê somente `version.json` e os `.exe` diretamente em `/BackupSyndPonto/_Atualizacao/`.
