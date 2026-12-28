@@ -29,7 +29,7 @@ uses
   uBackupEngine;
 
 const
-  APP_VERSION = '1.0.4';
+  APP_VERSION = '1.0.5';
   APP_AUTHOR  = 'Wilquer Santos';
 
   // Paleta moderna (formato BGR Delphi: $00BBGGRR)

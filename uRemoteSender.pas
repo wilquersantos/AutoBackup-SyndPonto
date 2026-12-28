@@ -18,6 +18,7 @@ uses
   System.SysUtils,
   System.Classes,
   System.IOUtils,
+  System.Zip,
   System.JSON,
   System.Generics.Collections,
   uConfig;
@@ -213,6 +214,7 @@ begin
     SB.AppendLine('$ErrorActionPreference = "Stop"');
     SB.AppendLine('[Console]::OutputEncoding = [System.Text.Encoding]::UTF8');
     SB.AppendLine('[System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12');
+    SB.AppendLine('try {');
     SB.AppendLine('$raw = [System.IO.File]::ReadAllText($CfgFile, [System.Text.Encoding]::UTF8)');
     SB.AppendLine('$cfg = $raw | ConvertFrom-Json');
     SB.AppendLine('$pass = [Environment]::GetEnvironmentVariable("AUTOBKP_SMTP_PASS")');
@@ -341,6 +343,12 @@ begin
     SB.AppendLine('  }');
     SB.AppendLine('}');
     SB.AppendLine('Write-Output "SMTP_OK"');
+    SB.AppendLine('} catch {');
+    SB.AppendLine('  $em = $_.Exception.Message');
+    SB.AppendLine('  if ($_.Exception.InnerException -and $_.Exception.InnerException.Message) { $em = $em + " | " + $_.Exception.InnerException.Message }');
+    SB.AppendLine('  [Console]::Error.WriteLine($em)');
+    SB.AppendLine('  exit 1');
+    SB.AppendLine('}');
     Result := SB.ToString;
   finally
     SB.Free;
@@ -440,6 +448,134 @@ begin
   end;
 end;
 
+function IsBlockedEmailExt(const AFileName: string): Boolean;
+const
+  BLOCKED: array[0..12] of string = (
+    '.dll', '.exe', '.bat', '.cmd', '.ps1', '.vbs',
+    '.js', '.msi', '.com', '.scr', '.jar', '.reg', '.sys'
+  );
+var
+  Ext, B: string;
+begin
+  Ext := LowerCase(ExtractFileExt(AFileName));
+  for B in BLOCKED do
+    if Ext = B then
+      Exit(True);
+  Result := False;
+end;
+
+function PrepareEmailSafeZip(
+  const ASrcZipPath: string;
+  out ASafeZipPath: string;
+  out AFilteredCount: Integer;
+  out ACreatedTemp: Boolean
+): Boolean;
+var
+  SrcZip, DstZip: TZipFile;
+  I: Integer;
+  HasBlocked: Boolean;
+  EntryStream: TStream;
+  Header: TZipHeader;
+  BaseName: string;
+begin
+  Result := True;
+  ASafeZipPath := ASrcZipPath;
+  AFilteredCount := 0;
+  ACreatedTemp := False;
+
+  if not SameText(ExtractFileExt(ASrcZipPath), '.zip') then
+    Exit;
+
+  SrcZip := TZipFile.Create;
+  try
+    SrcZip.Open(ASrcZipPath, zmRead);
+    HasBlocked := False;
+    for I := 0 to SrcZip.FileCount - 1 do
+    begin
+      if IsBlockedEmailExt(SrcZip.FileNames[I]) then
+      begin
+        HasBlocked := True;
+        Break;
+      end;
+    end;
+
+    if not HasBlocked then
+      Exit;
+
+    BaseName := TPath.GetFileNameWithoutExtension(ASrcZipPath) + '_email.zip';
+    ASafeZipPath := TPath.Combine(TPath.GetTempPath, BaseName);
+    try
+      if TFile.Exists(ASafeZipPath) then
+        TFile.Delete(ASafeZipPath);
+    except
+    end;
+
+    DstZip := TZipFile.Create;
+    try
+      DstZip.Open(ASafeZipPath, zmWrite);
+      for I := 0 to SrcZip.FileCount - 1 do
+      begin
+        if SrcZip.FileNames[I].Replace('\', '/').EndsWith('/') then
+          Continue;
+        if IsBlockedEmailExt(SrcZip.FileNames[I]) then
+        begin
+          Inc(AFilteredCount);
+          Continue;
+        end;
+        SrcZip.Read(I, EntryStream, Header);
+        try
+          var TempEntryFile := TPath.Combine(
+            TPath.GetTempPath,
+            Format('abk_e_%d_%d_%d.tmp', [GetCurrentProcessId, GetTickCount, I])
+          );
+          try
+            var FSOut := TFileStream.Create(TempEntryFile, fmCreate);
+            try
+              FSOut.CopyFrom(EntryStream, 0);
+            finally
+              FSOut.Free;
+            end;
+            DstZip.Add(TempEntryFile, SrcZip.FileNames[I], zcDeflate);
+          finally
+            try
+              if TFile.Exists(TempEntryFile) then
+                TFile.Delete(TempEntryFile);
+            except
+            end;
+          end;
+        finally
+          EntryStream.Free;
+        end;
+      end;
+    finally
+      DstZip.Free;
+    end;
+
+    ACreatedTemp := True;
+    LogEvent(
+      Format(
+        'Anexo de e-mail sanitizado: %d arquivo(s) binário(s) (.dll/.exe/script) omitido(s) apenas no envio SMTP; backup completo mantido localmente e no Dropbox.',
+        [AFilteredCount]
+      ),
+      'INFO',
+      'SMTP_SANITIZACAO'
+    );
+  finally
+    SrcZip.Free;
+  end;
+end;
+
+function FormatFriendlySmtpError(const ARawErr: string): string;
+var
+  Low: string;
+begin
+  Result := Trim(ARawErr);
+  Low := LowerCase(Result);
+  if (Pos('5.7.0', Low) > 0) or (Pos('potential security', Low) > 0) or (Pos('was blocked', Low) > 0) then
+    Result := 'O provedor de e-mail bloqueou o anexo por política de segurança (5.7.0). ' +
+              'Verifique se há arquivos bloqueados no backup. Detalhe: ' + Result;
+end;
+
 function ProcessRemoteSend(
   const AFilePath: string;
   const AEmpresaLabel: string;
@@ -447,14 +583,19 @@ function ProcessRemoteSend(
   out AMsg: string
 ): Boolean;
 var
-  DateLabel, SubjectText, BodyText, SendErr: string;
-  ChunkMB, I: Integer;
+  DateLabel, SubjectText, BodyText, SendErr, AttachFile, FilteredNote: string;
+  ChunkMB, I, FilteredCount: Integer;
   AllParts, CreatedParts: TList<string>;
   MaxBytes, FileSize: Int64;
   Atts: TArray<string>;
+  CreatedSafeZip: Boolean;
 begin
   Result := False;
   AMsg := '';
+  AttachFile := AFilePath;
+  FilteredCount := 0;
+  CreatedSafeZip := False;
+  FilteredNote := '';
 
   if not ACfg.RemoteEnabled then
   begin
@@ -479,7 +620,11 @@ begin
   CreatedParts := TList<string>.Create;
   try
     try
-      SplitFileStreaming(AFilePath, ChunkMB, AllParts, CreatedParts);
+      PrepareEmailSafeZip(AFilePath, AttachFile, FilteredCount, CreatedSafeZip);
+      if FilteredCount > 0 then
+        FilteredNote := Format(' (sem %d binário(s) .dll/.exe bloqueados por e-mail)', [FilteredCount]);
+
+      SplitFileStreaming(AttachFile, ChunkMB, AllParts, CreatedParts);
 
       MaxBytes := Int64(MAX_SINGLE_ATTACHMENT_MB) * 1024 * 1024;
       for I := 0 to AllParts.Count - 1 do
@@ -511,19 +656,23 @@ begin
           Format('Empresa: %s%s', [AEmpresaLabel, sLineBreak]) +
           Format('Arquivo: %s%s', [ExtractFileName(AllParts[I]), sLineBreak]) +
           Format('Data/Hora: %s', [FormatDateTime('dd/mm/yyyy hh:nn:ss', Now)]);
+        if FilteredCount > 0 then
+          BodyText := BodyText + sLineBreak + sLineBreak +
+            Format('Observação: %d arquivo(s) executável/DLL foram omitidos apenas deste anexo para evitar bloqueio do servidor de e-mail. O backup completo está salvo localmente e no Dropbox.', [FilteredCount]);
 
         SetLength(Atts, 1);
         Atts[0] := AllParts[I];
         if not SendEmailNative(ACfg, SubjectText, BodyText, Atts, SendErr) then
         begin
+          SendErr := FormatFriendlySmtpError(SendErr);
           LogEvent('Erro no envio SMTP: ' + SendErr, 'ERRO', 'SMTP_ERRO');
           AMsg := 'Erro SMTP: ' + SendErr;
           Exit;
         end;
       end;
 
-      LogEvent(Format('Envio SMTP concluído (%d parte(s)) para %s.', [AllParts.Count, ACfg.RemoteUser]), 'SUCESSO', 'SMTP_OK');
-      AMsg := Format('Enviado por e-mail (%s) com sucesso.', [ACfg.RemoteUser]);
+      LogEvent(Format('Envio SMTP concluído (%d parte(s)) para %s%s.', [AllParts.Count, ACfg.RemoteUser, FilteredNote]), 'SUCESSO', 'SMTP_OK');
+      AMsg := Format('Enviado por e-mail (%s) com sucesso%s.', [ACfg.RemoteUser, FilteredNote]);
       Result := True;
     except
       on E: Exception do
@@ -534,6 +683,13 @@ begin
     end;
   finally
     CleanupParts(CreatedParts);
+    if CreatedSafeZip and (AttachFile <> '') and TFile.Exists(AttachFile) then
+    begin
+      try
+        TFile.Delete(AttachFile);
+      except
+      end;
+    end;
     CreatedParts.Free;
     AllParts.Free;
   end;
