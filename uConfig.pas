@@ -45,6 +45,8 @@ type
     HorariosMarcados: array[0..23] of Boolean;
 
     // [TRANSMISSAO]
+    RemoteEnabled: Boolean;      // ATIVO ('S'/'N')
+    RemoteAttachBackup: Boolean; // ANEXAR_BACKUP ('S'/'N')
     RemoteUser: string;          // CONTA
     RemoteCopy: string;          // COPIA
     RemoteHost: string;          // HOST
@@ -52,6 +54,7 @@ type
     RemoteSsl: Boolean;          // SSL ('S'/'N')
     RemoteTls: Boolean;          // TLS ('S'/'N')
     RemotePassPlain: string;     // ACESSO (salvo com Windows DPAPI)
+    SupportContact: string;      // CONTATO_SUPORTE (exibido no alerta de corrupção)
   end;
 
   TAutoState = record
@@ -288,13 +291,16 @@ begin
   for I := 0 to 23 do
     Result.HorariosMarcados[I] := False;
 
+  Result.RemoteEnabled := False;
+  Result.RemoteAttachBackup := True;
   Result.RemoteUser := '';
   Result.RemoteCopy := '';
   Result.RemoteHost := '';
-  Result.RemotePort := 25;
+  Result.RemotePort := 587;
   Result.RemoteSsl := False;
-  Result.RemoteTls := False;
+  Result.RemoteTls := True;
   Result.RemotePassPlain := '';
+  Result.SupportContact := '';
 end;
 
 procedure ApplyRestrictedAcl(const ATargetPath: string; AIsDir: Boolean);
@@ -396,9 +402,16 @@ begin
       Result.RemoteUser := Trim(Ini.ReadString('TRANSMISSAO', 'CONTA', ''));
       Result.RemoteCopy := Trim(Ini.ReadString('TRANSMISSAO', 'COPIA', ''));
       Result.RemoteHost := Trim(Ini.ReadString('TRANSMISSAO', 'HOST', ''));
-      Result.RemotePort := Ini.ReadInteger('TRANSMISSAO', 'PORTA', 25);
+      Result.RemotePort := Ini.ReadInteger('TRANSMISSAO', 'PORTA', 587);
       Result.RemoteSsl := SameText(Trim(Ini.ReadString('TRANSMISSAO', 'SSL', 'N')), 'S');
       Result.RemoteTls := SameText(Trim(Ini.ReadString('TRANSMISSAO', 'TLS', 'N')), 'S');
+      Val := UpperCase(Trim(Ini.ReadString('TRANSMISSAO', 'ATIVO', '')));
+      if Val <> '' then
+        Result.RemoteEnabled := (Val = 'S')
+      else
+        Result.RemoteEnabled := (Result.RemoteUser <> '') and (Result.RemoteHost <> '');
+      Result.RemoteAttachBackup := not SameText(Trim(Ini.ReadString('TRANSMISSAO', 'ANEXAR_BACKUP', 'S')), 'N');
+      Result.SupportContact := Trim(Ini.ReadString('TRANSMISSAO', 'CONTATO_SUPORTE', ''));
       RawPass := Ini.ReadString('TRANSMISSAO', 'ACESSO', '');
       Result.RemotePassPlain := UnprotectSecret(RawPass, AMigratedPassword);
     finally
@@ -475,6 +488,14 @@ begin
       end;
 
     // [TRANSMISSAO]
+    if ACfg.RemoteEnabled then
+      Ini.WriteString('TRANSMISSAO', 'ATIVO', 'S')
+    else
+      Ini.WriteString('TRANSMISSAO', 'ATIVO', 'N');
+    if ACfg.RemoteAttachBackup then
+      Ini.WriteString('TRANSMISSAO', 'ANEXAR_BACKUP', 'S')
+    else
+      Ini.WriteString('TRANSMISSAO', 'ANEXAR_BACKUP', 'N');
     Ini.WriteString('TRANSMISSAO', 'CONTA', Trim(ACfg.RemoteUser));
     Ini.WriteString('TRANSMISSAO', 'COPIA', Trim(ACfg.RemoteCopy));
     Ini.WriteString('TRANSMISSAO', 'HOST', Trim(ACfg.RemoteHost));
@@ -488,6 +509,7 @@ begin
     else
       Ini.WriteString('TRANSMISSAO', 'TLS', 'N');
     Ini.WriteString('TRANSMISSAO', 'ACESSO', EncPass);
+    Ini.WriteString('TRANSMISSAO', 'CONTATO_SUPORTE', Trim(ACfg.SupportContact));
 
     Ini.UpdateFile;
   finally

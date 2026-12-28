@@ -32,7 +32,7 @@ var
   Lock: TSingleInstanceLock;
   Cfg: TAppConfig;
   State: TAutoState;
-  Migrated: Boolean;
+  Migrated, Corrupted: Boolean;
 begin
   Prefix := GetInstancePrefix;
   Lock := TSingleInstanceLock.Create(Prefix);
@@ -40,15 +40,15 @@ begin
     if not Lock.Acquired then
     begin
       if Lock.ErrorCode = 'already_running' then
-        LogEvent(Format('Execução ignorada: já existe um backup em andamento para "%s".', [Prefix]), 'WARN')
+        LogEvent(Format('Execução ignorada: já existe um backup em andamento para "%s".', [Prefix]), 'WARN', 'BACKUP_IGNORADO')
       else
-        LogEvent(Format('Não foi possível adquirir lock de instância única (%s) para "%s".', [Lock.ErrorCode, Prefix]), 'ERRO');
+        LogEvent(Format('Não foi possível adquirir lock de instância única (%s) para "%s".', [Lock.ErrorCode, Prefix]), 'ERRO', 'BACKUP_LOCK_ERRO');
       Exit;
     end;
 
     if not TFile.Exists(GetConfigFilePath) then
     begin
-      LogEvent('Erro: Arquivo BKP\BKPAGENDA.INI não encontrado. Configure pelo aplicativo primeiro.', 'ERRO');
+      LogEvent('Erro: Arquivo BKP\BKPAGENDA.INI não encontrado. Configure pelo aplicativo primeiro.', 'ERRO', 'BACKUP_ERRO');
       Exit;
     end;
 
@@ -56,29 +56,31 @@ begin
     State := LoadAutoState;
     if State.BackupAutoDesativado then
     begin
-      LogEvent('Execução automática ignorada: BACKUP_AUTO_DESATIVADO=S em BKPAUTOMATICO.INI.', 'INFO');
+      LogEvent('Execução automática ignorada: BACKUP_AUTO_DESATIVADO=S em BKPAUTOMATICO.INI.', 'INFO', 'BACKUP_DESATIVADO');
       Exit;
     end;
 
     if not GetDbCredentials(DbUser, DbPass) then
     begin
-      LogEvent('Erro de segurança: credenciais do banco não configuradas (uSecrets / .env.developer).', 'ERRO');
+      LogEvent('Erro de segurança: credenciais do banco não configuradas (uSecrets / .env.developer).', 'ERRO', 'BACKUP_ERRO');
       Exit;
     end;
 
     if (Cfg.DestPath = '') or (Cfg.GbakPath = '') then
     begin
-      LogEvent('Erro: Configurações incompletas em BKPAGENDA.INI (PASTABKP ou GBAK_PATH ausente).', 'ERRO');
+      LogEvent('Erro: Configurações incompletas em BKPAGENDA.INI (PASTABKP ou GBAK_PATH ausente).', 'ERRO', 'BACKUP_ERRO');
       Exit;
     end;
 
-    LogEvent('Iniciando backup em segundo plano das pastas em: ' + GetDefaultSystemDir, 'INFO');
+    LogEvent('Iniciando backup em segundo plano das pastas em: ' + GetDefaultSystemDir, 'INFO', 'BACKUP_INICIO');
     try
-      if PerformBackup(Cfg, DbUser, DbPass, Msg) then
-        LogEvent('Backup concluído: ' + Msg, 'SUCESSO')
+      Corrupted := False;
+      if PerformBackupEx(Cfg, DbUser, DbPass, Msg, Corrupted) then
+        LogEvent('Backup concluído: ' + Msg, 'SUCESSO', 'BACKUP_OK')
       else
       begin
-        LogEvent('Falha ao realizar backup: ' + Msg, 'ERRO');
+        if not Corrupted then
+          LogEvent('Falha ao realizar backup: ' + Msg, 'ERRO', 'BACKUP_ERRO');
         LogPath := GetLogFilePath;
 
         // Atualiza controle de envio de log de erro
@@ -86,7 +88,8 @@ begin
         State.DataEnvioLogErro := FormatDateTime('dd/mm/yyyy hh:nn:ss', Now);
         SaveAutoState(State);
 
-        if (Trim(Cfg.RemoteUser) <> '') and (Cfg.RemotePassPlain <> '') then
+        // Para corrupção, PerformBackupEx já disparou SendCorruptionAlertEmail
+        if (not Corrupted) and Cfg.RemoteEnabled and (Trim(Cfg.RemoteUser) <> '') and (Cfg.RemotePassPlain <> '') then
           SendAlertEmail(Cfg, Prefix, Msg, LogPath, AlertMsg);
 
         if ((not State.BackupDropboxDesativado) or State.BackupDropboxForcado) and TFile.Exists(LogPath) then
@@ -94,7 +97,7 @@ begin
       end;
     except
       on E: Exception do
-        LogEvent('Exceção inesperada durante backup: ' + E.Message, 'ERRO');
+        LogEvent('Exceção inesperada durante backup: ' + E.Message, 'ERRO', 'BACKUP_EXCECAO');
     end;
   finally
     Lock.Free;

@@ -1,15 +1,18 @@
 ﻿unit uLogger;
 
 {
-  Log diário no padrão Syndata: Historico\Synd_Backup_ddMMyy.log
+  Sistema de logs individuais por movimentação na pasta historico_autobkp:
+  - Cria automaticamente <Raiz>\historico_autobkp\.
+  - Cada movimentação gera seu próprio arquivo .log com data/hora, milissegundos,
+    sequencial e tipo do evento (não concentra tudo em um único arquivo).
   - Thread-safe (TCriticalSection).
-  - Rotação por tamanho (máx. 5 MB × 3 backups).
-  - Sanitização automática de senhas e tokens.
+  - Sanitização automática de senhas, tokens e credenciais.
 }
 
 interface
 
 uses
+  Winapi.Windows,
   System.SysUtils,
   System.Classes,
   System.IOUtils,
@@ -17,19 +20,21 @@ uses
   System.RegularExpressions;
 
 const
-  MAX_LOG_BYTES = 5 * 1024 * 1024; // 5 MB por arquivo
-  MAX_LOG_BACKUPS = 3;
+  LOGS_FOLDER_NAME = 'historico_autobkp';
 
 function GetAppDir: string;
 function GetSystemRootDir: string;
+function GetLogsDir: string;
 function GetLogFilePath: string;
 function SanitizeLogMessage(const AMsg: string): string;
-procedure LogEvent(const AMsg: string; const ALevel: string = 'INFO');
+procedure LogEvent(const AMsg: string; const ALevel: string = 'INFO'; const AAction: string = '');
 
 implementation
 
 var
   GLogLock: TCriticalSection;
+  GLogSeq: Integer = 0;
+  GLastLogPath: string = '';
 
 function GetAppDir: string;
 begin
@@ -48,12 +53,19 @@ begin
     Result := AppDir;
 end;
 
+function GetLogsDir: string;
+begin
+  Result := TPath.Combine(GetSystemRootDir, LOGS_FOLDER_NAME);
+end;
+
 function GetLogFilePath: string;
 begin
-  Result := TPath.Combine(
-    TPath.Combine(GetSystemRootDir, 'Historico'),
-    Format('Synd_Backup_%s.log', [FormatDateTime('ddmmyy', Date)])
-  );
+  GLogLock.Acquire;
+  try
+    Result := GLastLogPath;
+  finally
+    GLogLock.Release;
+  end;
 end;
 
 function SanitizeLogMessage(const AMsg: string): string;
@@ -61,86 +73,161 @@ begin
   Result := AMsg;
   Result := TRegEx.Replace(Result, '(-pass(?:word)?\s+)(\S+)', '$1***', [roIgnoreCase]);
   Result := TRegEx.Replace(Result, '(ISC_PASSWORD\s*=\s*)(\S+)', '$1***', [roIgnoreCase]);
+  Result := TRegEx.Replace(Result, '(AUTOBKP_SMTP_PASS\s*=\s*)(\S+)', '$1***', [roIgnoreCase]);
   Result := TRegEx.Replace(Result, '(remote_pass\s*[:=]\s*)(\S+)', '$1***', [roIgnoreCase]);
+  Result := TRegEx.Replace(Result, '(smtp_pass\s*[:=]\s*)(\S+)', '$1***', [roIgnoreCase]);
   Result := TRegEx.Replace(Result, '(ACESSO\s*[:=]\s*)(\S+)', '$1***', [roIgnoreCase]);
   Result := TRegEx.Replace(Result, '(refresh_token\s*[:=]\s*)(\S+)', '$1***', [roIgnoreCase]);
   Result := TRegEx.Replace(Result, '(app_secret\s*[:=]\s*)(\S+)', '$1***', [roIgnoreCase]);
   Result := TRegEx.Replace(Result, '(Bearer\s+)([A-Za-z0-9._\-]+)', '$1***', [roIgnoreCase]);
 end;
 
-procedure RotateIfNeeded(const ALogPath: string);
+function NormalizeTag(const ARaw: string): string;
 var
-  Info: TFileStream;
-  Size: Int64;
-  I: Integer;
-  Src, Dst: string;
+  S: string;
 begin
-  if not TFile.Exists(ALogPath) then
-    Exit;
+  S := UpperCase(Trim(ARaw));
+  S := S.Replace('Á', 'A').Replace('À', 'A').Replace('Ã', 'A').Replace('Â', 'A')
+        .Replace('É', 'E').Replace('Ê', 'E').Replace('Í', 'I')
+        .Replace('Ó', 'O').Replace('Ô', 'O').Replace('Õ', 'O')
+        .Replace('Ú', 'U').Replace('Ç', 'C');
+  S := TRegEx.Replace(S, '[^A-Z0-9]+', '_');
+  S := Trim(S.Replace('__', '_'));
+  while S.StartsWith('_') do
+    Delete(S, 1, 1);
+  while S.EndsWith('_') do
+    Delete(S, Length(S), 1);
+  if Length(S) > 32 then
+    S := Copy(S, 1, 32);
+  if S = '' then
+    S := 'EVENTO';
+  Result := S;
+end;
 
-  try
-    Info := TFileStream.Create(ALogPath, fmOpenRead or fmShareDenyNone);
-    try
-      Size := Info.Size;
-    finally
-      Info.Free;
-    end;
+function InferActionTag(const AMsg, ALevel, AAction: string): string;
+var
+  Lower: string;
+begin
+  if Trim(AAction) <> '' then
+    Exit(NormalizeTag(AAction));
 
-    if Size < MAX_LOG_BYTES then
-      Exit;
+  Lower := LowerCase(AMsg);
+  if Pos('corrompid', Lower) > 0 then Exit('BACKUP_CORROMPIDO');
+  if Pos('backup', Lower) > 0 then
+  begin
+    if Pos('conclu', Lower) > 0 then Exit('BACKUP_OK');
+    if Pos('inici', Lower) > 0 then Exit('BACKUP_INICIO');
+    if (Pos('falh', Lower) > 0) or (Pos('erro', Lower) > 0) then Exit('BACKUP_ERRO');
+    Exit('BACKUP');
+  end;
+  if Pos('restaura', Lower) > 0 then
+  begin
+    if Pos('conclu', Lower) > 0 then Exit('RESTAURACAO_OK');
+    if Pos('inici', Lower) > 0 then Exit('RESTAURACAO_INICIO');
+    if (Pos('falh', Lower) > 0) or (Pos('erro', Lower) > 0) then Exit('RESTAURACAO_ERRO');
+    Exit('RESTAURACAO');
+  end;
+  if Pos('servi', Lower) > 0 then
+  begin
+    if Pos('inici', Lower) > 0 then Exit('SERVICO_INICIADO');
+    if Pos('parad', Lower) > 0 then Exit('SERVICO_PARADO');
+    if Pos('remov', Lower) > 0 then Exit('SERVICO_REMOVIDO');
+    Exit('SERVICO');
+  end;
+  if Pos('smtp', Lower) > 0 then
+  begin
+    if Pos('teste', Lower) > 0 then Exit('SMTP_TESTE');
+    if Pos('alerta', Lower) > 0 then Exit('SMTP_ALERTA');
+    if Pos('erro', Lower) > 0 then Exit('SMTP_ERRO');
+    Exit('SMTP');
+  end;
+  if Pos('dropbox', Lower) > 0 then
+    Exit('DROPBOX');
+  if Pos('atualiza', Lower) > 0 then
+    Exit('ATUALIZACAO');
+  if Pos('senha do dia', Lower) > 0 then
+    Exit('ACESSO');
+  if Pos('valida', Lower) > 0 then
+    Exit('VALIDACAO');
 
-    for I := MAX_LOG_BACKUPS downto 1 do
-    begin
-      if I = 1 then
-        Src := ALogPath
-      else
-        Src := ALogPath + '.' + IntToStr(I - 1);
-      Dst := ALogPath + '.' + IntToStr(I);
+  Result := NormalizeTag(ALevel);
+end;
 
-      if TFile.Exists(Dst) then
-        TFile.Delete(Dst);
-      if TFile.Exists(Src) then
-        TFile.Move(Src, Dst);
-    end;
-  except
+function GetExecModeLabel: string;
+var
+  I: Integer;
+  Arg: string;
+begin
+  for I := 1 to ParamCount do
+  begin
+    Arg := LowerCase(ParamStr(I));
+    if (Arg = '--service') or (Arg = '-service') or (Arg = '/service') then
+      Exit('SERVICO_WINDOWS');
+    if (Arg = '--background') or (Arg = '-background') or (Arg = '/background') then
+      Exit('BACKGROUND');
+  end;
+  Result := 'INTERFACE_GUI';
+end;
+
+function BuildUniqueLogFilePath(const ALogsDir, ATag: string): string;
+var
+  Stamp: string;
+  Suffix: Integer;
+begin
+  Inc(GLogSeq);
+  Stamp := FormatDateTime('yyyy-mm-dd_hh-nn-ss-zzz', Now);
+  Result := TPath.Combine(ALogsDir, Format('%s_%.3d_%s.log', [Stamp, GLogSeq, ATag]));
+  Suffix := 1;
+  while TFile.Exists(Result) do
+  begin
+    Result := TPath.Combine(ALogsDir, Format('%s_%.3d_%d_%s.log', [Stamp, GLogSeq, Suffix, ATag]));
+    Inc(Suffix);
   end;
 end;
 
-procedure LogEvent(const AMsg: string; const ALevel: string);
+procedure LogEvent(const AMsg: string; const ALevel: string; const AAction: string);
 var
-  LogPath, LogDir, Line: string;
-  FS: TFileStream;
+  LogsDir, LogPath, Tag, SafeMsg, Content: string;
   Bytes: TBytes;
+  FS: TFileStream;
 begin
   GLogLock.Acquire;
   try
     try
-      LogPath := GetLogFilePath;
-      LogDir := ExtractFileDir(LogPath);
-      if (LogDir <> '') and not TDirectory.Exists(LogDir) then
-        TDirectory.CreateDirectory(LogDir);
+      LogsDir := GetLogsDir;
+      if not TDirectory.Exists(LogsDir) then
+        TDirectory.CreateDirectory(LogsDir);
 
-      RotateIfNeeded(LogPath);
+      Tag := InferActionTag(AMsg, ALevel, AAction);
+      LogPath := BuildUniqueLogFilePath(LogsDir, Tag);
+      SafeMsg := SanitizeLogMessage(AMsg);
 
-      Line := Format('[%s] [%s] %s%s', [
-        FormatDateTime('dd/mm/yyyy hh:nn:ss', Now),
-        ALevel,
-        SanitizeLogMessage(AMsg),
-        sLineBreak
-      ]);
-      Bytes := TEncoding.UTF8.GetBytes(Line);
+      Content :=
+        '============================================================' + sLineBreak +
+        'REGISTRO DE MOVIMENTACAO - AUTOBACKUP SYNDPONTO' + sLineBreak +
+        '============================================================' + sLineBreak +
+        Format('DATA/HORA : %s%s', [FormatDateTime('dd/mm/yyyy hh:nn:ss.zzz', Now), sLineBreak]) +
+        Format('EVENTO    : %s%s', [Tag, sLineBreak]) +
+        Format('NIVEL     : %s%s', [UpperCase(Trim(ALevel)), sLineBreak]) +
+        Format('MODO      : %s%s', [GetExecModeLabel, sLineBreak]) +
+        Format('PID       : %d%s', [GetCurrentProcessId, sLineBreak]) +
+        Format('USUARIO   : %s%s', [GetEnvironmentVariable('USERNAME'), sLineBreak]) +
+        Format('MAQUINA   : %s%s', [GetEnvironmentVariable('COMPUTERNAME'), sLineBreak]) +
+        '------------------------------------------------------------' + sLineBreak +
+        'MENSAGEM:' + sLineBreak +
+        SafeMsg + sLineBreak +
+        '============================================================' + sLineBreak;
 
-      if TFile.Exists(LogPath) then
-        FS := TFileStream.Create(LogPath, fmOpenReadWrite or fmShareDenyNone)
-      else
-        FS := TFileStream.Create(LogPath, fmCreate or fmShareDenyNone);
+      Bytes := TEncoding.UTF8.GetBytes(Content);
+      FS := TFileStream.Create(LogPath, fmCreate or fmShareDenyWrite);
       try
-        FS.Seek(0, soEnd);
         if Length(Bytes) > 0 then
           FS.WriteBuffer(Bytes[0], Length(Bytes));
       finally
         FS.Free;
       end;
+
+      GLastLogPath := LogPath;
     except
     end;
   finally

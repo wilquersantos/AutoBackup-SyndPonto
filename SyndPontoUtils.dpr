@@ -55,6 +55,7 @@ begin
   // OBS: FindCmdLineSwitch não reconhece prefixo duplo ('--'), por isso usamos HasCmdFlag.
   if HasCmdFlag('service') then
   begin
+    LogEvent('AutoBackup iniciado em modo Serviço Windows (--service).', 'INFO', 'INICIALIZACAO');
     RunWindowsBackupService;
     Exit;
   end;
@@ -63,6 +64,7 @@ begin
   // não inicializa VCL, não abre janelas e NÃO exige Senha do Dia.
   if HasCmdFlag('background') then
   begin
+    LogEvent('AutoBackup iniciado em modo segundo plano (--background).', 'INFO', 'INICIALIZACAO');
     RunBackgroundJob;
     Exit;
   end;
@@ -78,6 +80,8 @@ begin
     );
     Halt(1);
   end;
+
+  LogEvent('AutoBackup interface gráfica iniciada.', 'INFO', 'INICIALIZACAO');
 
   Application.Initialize;
   Application.MainFormOnTaskbar := True;

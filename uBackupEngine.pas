@@ -41,6 +41,23 @@ uses
   FireDAC.Comp.Client,
   uConfig;
 
+type
+  TRestoreItem = record
+    RelPath: string;
+    FolderGroup: string;
+    SizeBytes: Int64;
+    IsDatabase: Boolean;
+  end;
+
+  TRestoreReport = record
+    SourceFile: string;
+    TargetRoot: string;
+    RestoredDbs: Integer;
+    RestoredFiles: Integer;
+    TotalBytes: Int64;
+    Items: TArray<TRestoreItem>;
+  end;
+
 const
   GFIX_TIMEOUT_MS = 15 * 60 * 1000;          // 15 minutos
   GBAK_TIMEOUT_MS = 60 * 60 * 1000;          // 60 minutos
@@ -52,8 +69,21 @@ function PerformBackup(
   out AMsg: string
 ): Boolean;
 
+function PerformBackupEx(
+  const ACfg: TAppConfig;
+  const ADbUser, ADbPass: string;
+  out AMsg: string;
+  out ACorrupted: Boolean
+): Boolean;
+
 function PerformRestore(
   const ASrcPath, ARootDir, AGbakPath, ADbUser, ADbPass: string;
+  out AMsg: string
+): Boolean;
+
+function PerformRestoreEx(
+  const ASrcPath, ARootDir, AGbakPath, ADbUser, ADbPass: string;
+  out AReport: TRestoreReport;
   out AMsg: string
 ): Boolean;
 
@@ -568,6 +598,11 @@ end;
 function VerifyZipIntegrity(const AZipPath: string; out AEntryCount: Integer; out AError: string): Boolean;
 var
   Zip: TZipFile;
+  I, ReadLen: Integer;
+  EntryStream: TStream;
+  Header: TZipHeader;
+  Buf: array[0..65535] of Byte;
+  TotalRead: Int64;
 begin
   Result := False;
   AEntryCount := 0;
@@ -595,10 +630,33 @@ begin
         AError := 'Arquivo ZIP está vazio (nenhuma entrada).';
         Exit;
       end;
+
+      // Lê todos os streams internos para detectar corrupção de CRC/compressão
+      for I := 0 to AEntryCount - 1 do
+      begin
+        if Zip.FileNames[I].Replace('\', '/').EndsWith('/') then
+          Continue;
+        Zip.Read(I, EntryStream, Header);
+        try
+          TotalRead := 0;
+          repeat
+            ReadLen := EntryStream.Read(Buf[0], SizeOf(Buf));
+            Inc(TotalRead, ReadLen);
+          until ReadLen = 0;
+        finally
+          EntryStream.Free;
+        end;
+        if (Header.UncompressedSize > 0) and (TotalRead <> Int64(Header.UncompressedSize)) then
+        begin
+          AError := Format('Entrada corrompida no ZIP: "%s" (tamanho lido divergente).', [Zip.FileNames[I]]);
+          Exit;
+        end;
+      end;
+
       Result := True;
     except
       on E: Exception do
-        AError := 'Falha ao reabrir ZIP para verificação: ' + E.Message;
+        AError := 'Falha ao verificar integridade interna do ZIP: ' + E.Message;
     end;
   finally
     Zip.Free;
@@ -610,6 +668,7 @@ procedure ProcessFdbFile(
   var AFdbCount: Integer;
   var ADbLabel, ACnpj, AVersao, AMetadataText: string;
   out AOk: Boolean;
+  out ACorrupted: Boolean;
   out AError: string
 );
 var
@@ -620,6 +679,7 @@ var
   FbkSize: Int64;
 begin
   AOk := False;
+  ACorrupted := False;
   AError := '';
   Inc(AFdbCount);
 
@@ -639,6 +699,7 @@ begin
 
     if not ValidateDatabase(TempFdbPath, AGbakPath, ADbUser, ADbPass, ValidationMsg) then
     begin
+      ACorrupted := True;
       AError := ValidationMsg;
       Exit;
     end
@@ -664,6 +725,7 @@ begin
 
     if HasGbakCorruptionSignal(OutText + ' ' + ErrText, MatchedCorrupt) then
     begin
+      ACorrupted := True;
       AError := Format('Corrupção detectada pelo gbak em "%s" (%s):%s%s', [
         ExtractFileName(AFdbFile), MatchedCorrupt, sLineBreak, ErrText
       ]);
@@ -672,6 +734,7 @@ begin
 
     if RC <> 0 then
     begin
+      ACorrupted := True;
       AError := Format('Erro no gbak (%s):%s%s', [ExtractFileName(AFdbFile), sLineBreak, ErrText]);
       Exit;
     end;
@@ -679,6 +742,7 @@ begin
     FbkSize := GetFileSizeBytes(TempFbkPath);
     if (not TFile.Exists(TempFbkPath)) or (FbkSize = 0) then
     begin
+      ACorrupted := True;
       AError := Format('O arquivo .fbk gerado para "%s" não existe ou está vazio (0 bytes).', [ExtractFileName(AFdbFile)]);
       Exit;
     end;
@@ -723,10 +787,44 @@ begin
   AddFolderRecursiveToZip(AZip, ARootDir, RelPath, '', False, AAddedCount, ASkippedCount);
 end;
 
+procedure HandleCorruptedBackupAlert(
+  const ACfg: TAppConfig;
+  const ADbLabel, ADetailMsg: string;
+  var AMsg: string
+);
+var
+  LogFile, AlertMsg: string;
+begin
+  LogEvent('BACKUP CORROMPIDO DETECTADO: ' + ADetailMsg, 'ERRO', 'BACKUP_CORROMPIDO');
+  LogFile := GetLogFilePath;
+
+  if ACfg.RemoteEnabled and (Trim(ACfg.RemoteUser) <> '') and (ACfg.RemotePassPlain <> '') then
+  begin
+    if SendCorruptionAlertEmail(ACfg, IfThen(ADbLabel <> '', ADbLabel, GetInstancePrefix), ADetailMsg, LogFile, AlertMsg) then
+      AMsg := AMsg + sLineBreak + '[+] ' + AlertMsg
+    else
+      AMsg := AMsg + sLineBreak + '[-] ' + AlertMsg;
+  end
+  else
+    AMsg := AMsg + sLineBreak + '[-] Configure e ative o e-mail (SMTP) para receber alertas automáticos de corrupção.';
+end;
+
 function PerformBackup(
   const ACfg: TAppConfig;
   const ADbUser, ADbPass: string;
   out AMsg: string
+): Boolean;
+var
+  DummyCorrupted: Boolean;
+begin
+  Result := PerformBackupEx(ACfg, ADbUser, ADbPass, AMsg, DummyCorrupted);
+end;
+
+function PerformBackupEx(
+  const ACfg: TAppConfig;
+  const ADbUser, ADbPass: string;
+  out AMsg: string;
+  out ACorrupted: Boolean
 ): Boolean;
 var
   RootDir, Timestamp, TempWorkDir, FolderName, FullFolderPath: string;
@@ -737,14 +835,16 @@ var
   FdbFiles: TArray<string>;
   FdbFile, FdbErr: string;
   Zip: TZipFile;
-  Ok, HasAnyFolder, MountedExternal, FdbOk: Boolean;
+  Ok, HasAnyFolder, MountedExternal, FdbOk, FdbCorrupt: Boolean;
   FdbCount, AddedCount, SkippedCount, ZipEntries: Integer;
   State: TAutoState;
 begin
   Result := False;
+  ACorrupted := False;
   AMsg := '';
   MountedExternal := False;
   DriveLetter := '';
+  DbLabel := '';
 
   if (ACfg.DestPath = '') or (ACfg.GbakPath = '') or (ADbUser = '') or (ADbPass = '') then
   begin
@@ -873,11 +973,16 @@ begin
       begin
         ProcessFdbFile(
           RootDir, FdbFile, TempWorkDir, ACfg.GbakPath, ADbUser, ADbPass,
-          FdbCount, DbLabel, Cnpj, Versao, MetaText, FdbOk, FdbErr
+          FdbCount, DbLabel, Cnpj, Versao, MetaText, FdbOk, FdbCorrupt, FdbErr
         );
         if not FdbOk then
         begin
           AMsg := FdbErr;
+          if FdbCorrupt then
+          begin
+            ACorrupted := True;
+            HandleCorruptedBackupAlert(ACfg, DbLabel, FdbErr, AMsg);
+          end;
           Exit;
         end;
       end;
@@ -972,12 +1077,29 @@ begin
     TFile.Move(TempSynPath, FinalZipPath);
     TempSynPath := '';
 
-    // Verifica integridade estrutural do ZIP gerado antes de considerar sucesso
+    // Verifica integridade estrutural (CRC/streams internos) do ZIP gerado
     if not VerifyZipIntegrity(FinalZipPath, ZipEntries, ZipErr) then
     begin
-      AMsg := 'Falha na verificação do ZIP gerado: ' + ZipErr;
-      LogEvent(AMsg, 'ERRO');
+      ACorrupted := True;
+      AMsg := 'Backup CORROMPIDO (falha na verificação do ZIP): ' + ZipErr;
+      SafeRemoveFile(FinalZipPath);
+      HandleCorruptedBackupAlert(ACfg, DbLabel, ZipErr, AMsg);
       Exit;
+    end;
+
+    // Teste real de restauração temporária dos bancos .fbk dentro do ZIP gerado
+    if FdbCount > 0 then
+    begin
+      var DeepValMsg: string;
+      if not ValidateBackupArchive(FinalZipPath, ACfg.GbakPath, ADbUser, ADbPass, DeepValMsg) then
+      begin
+        ACorrupted := True;
+        AMsg := 'Backup CORROMPIDO (falha no teste de restauração do banco): ' + DeepValMsg;
+        SafeRemoveFile(FinalZipPath);
+        HandleCorruptedBackupAlert(ACfg, DbLabel, DeepValMsg, AMsg);
+        Exit;
+      end;
+      LogEvent('Integridade do backup confirmada (ZIP + teste de restauração): ' + ExtractFileName(FinalZipPath), 'SUCESSO', 'INTEGRIDADE_OK');
     end;
 
     SafeRemoveDir(TempWorkDir);
@@ -1017,13 +1139,13 @@ begin
     SaveAutoState(State);
 
     RemoteMsg := '';
-    if Trim(ACfg.RemoteUser) <> '' then
+    if ACfg.RemoteEnabled and (Trim(ACfg.RemoteUser) <> '') then
     begin
       Ok := ProcessRemoteSend(FinalZipPath, DbLabel, ACfg, TmpMsg);
       if Ok then
         RemoteMsg := sLineBreak + '[+] ' + TmpMsg
       else
-        RemoteMsg := sLineBreak + '[-] Falha Envio Remoto: ' + TmpMsg;
+        RemoteMsg := sLineBreak + '[-] Falha Envio E-mail (SMTP): ' + TmpMsg;
     end;
 
     AMsg := Format(
@@ -1307,15 +1429,45 @@ begin
   end;
 end;
 
+procedure AppendRestoreItem(
+  var AReport: TRestoreReport;
+  const ARelPath, AFolderGroup: string;
+  ASizeBytes: Int64;
+  AIsDatabase: Boolean
+);
+var
+  Idx: Integer;
+begin
+  Idx := Length(AReport.Items);
+  SetLength(AReport.Items, Idx + 1);
+  AReport.Items[Idx].RelPath := ARelPath;
+  AReport.Items[Idx].FolderGroup := AFolderGroup;
+  AReport.Items[Idx].SizeBytes := ASizeBytes;
+  AReport.Items[Idx].IsDatabase := AIsDatabase;
+  Inc(AReport.TotalBytes, ASizeBytes);
+end;
+
 function PerformRestore(
   const ASrcPath, ARootDir, AGbakPath, ADbUser, ADbPass: string;
   out AMsg: string
 ): Boolean;
 var
-  RootFull, TempRestoreDir, SafeRel, TargetFull, TopFolder, FirstSeg: string;
+  DummyReport: TRestoreReport;
+begin
+  Result := PerformRestoreEx(ASrcPath, ARootDir, AGbakPath, ADbUser, ADbPass, DummyReport, AMsg);
+end;
+
+function PerformRestoreEx(
+  const ASrcPath, ARootDir, AGbakPath, ADbUser, ADbPass: string;
+  out AReport: TRestoreReport;
+  out AMsg: string
+): Boolean;
+var
+  RootFull, TempRestoreDir, SafeRel, TargetFull, TopFolder, FirstSeg, RelDbPath, TargetDbFull: string;
   Ext, Err: string;
   Zip: TZipFile;
-  I, RestoredFiles, RestoredDbs: Integer;
+  I: Integer;
+  FSize: Int64;
   EntryStream: TStream;
   OutStream: TFileStream;
   Header: TZipHeader;
@@ -1323,6 +1475,12 @@ var
 begin
   Result := False;
   AMsg := '';
+  AReport.SourceFile := ASrcPath;
+  AReport.TargetRoot := ARootDir;
+  AReport.RestoredDbs := 0;
+  AReport.RestoredFiles := 0;
+  AReport.TotalBytes := 0;
+  SetLength(AReport.Items, 0);
 
   if (ASrcPath = '') or (ARootDir = '') or (AGbakPath = '') or (ADbUser = '') or (ADbPass = '') then
   begin
@@ -1343,6 +1501,7 @@ begin
   end;
 
   RootFull := IncludeTrailingPathDelimiter(TPath.GetFullPath(ARootDir));
+  AReport.TargetRoot := RootFull;
   Ext := LowerCase(ExtractFileExt(ASrcPath));
 
   if IsBackupDbExt(Ext) then
@@ -1353,6 +1512,9 @@ begin
       AMsg := Err;
       Exit;
     end;
+    FSize := GetFileSizeBytes(TargetFull);
+    AReport.RestoredDbs := 1;
+    AppendRestoreItem(AReport, 'BD\SYNDPONTO.FDB', 'BD', FSize, True);
     AMsg := 'Restauração concluída com sucesso:' + sLineBreak + TargetFull;
     Exit(True);
   end;
@@ -1364,8 +1526,6 @@ begin
   end;
 
   TempRestoreDir := TPath.Combine(TPath.GetTempPath, Format('spu_restore_%d', [GetCurrentProcessId]));
-  RestoredFiles := 0;
-  RestoredDbs := 0;
 
   try
     TDirectory.CreateDirectory(TempRestoreDir);
@@ -1406,13 +1566,13 @@ begin
 
         if IsStructuredZip then
         begin
-          if SameText(TopFolder, 'Debug') or SameText(TopFolder, 'Historico') or SameText(TopFolder, 'LogPdv') then
+          if SameText(TopFolder, 'Debug') or
+             SameText(TopFolder, 'Historico') or
+             SameText(TopFolder, LOGS_FOLDER_NAME) or
+             SameText(TopFolder, 'LogPdv') then
             Continue;
-          if not (SameText(TopFolder, 'BD') or
-                  SameText(TopFolder, 'ServidorNotaFiscal') or
-                  SameText(TopFolder, 'Relatorio') or
-                  SameText(TopFolder, 'RelatorioPersonalizado') or
-                  SameText(TopFolder, 'CTeMDFe')) then
+          // Ignora arquivo informativo solto na raiz (ex.: Versao_SyndPonto_*.txt)
+          if (Pos(PathDelim, SafeRel) = 0) then
             Continue;
 
           if IsBackupDbExt(ExtractFileExt(SafeRel)) and
@@ -1431,10 +1591,12 @@ begin
               EntryStream.Free;
             end;
 
+            RelDbPath := TPath.ChangeExtension(SafeRel, '.fdb');
+            TargetDbFull := TPath.GetFullPath(TPath.Combine(RootFull, RelDbPath));
             if not RestoreSingleGbak(
               AGbakPath,
               TargetFull,
-              TPath.GetFullPath(TPath.Combine(RootFull, TPath.ChangeExtension(SafeRel, '.fdb'))),
+              TargetDbFull,
               ADbUser,
               ADbPass,
               Err
@@ -1444,7 +1606,9 @@ begin
               Exit;
             end;
             SafeRemoveFile(TargetFull);
-            Inc(RestoredDbs);
+            FSize := GetFileSizeBytes(TargetDbFull);
+            Inc(AReport.RestoredDbs);
+            AppendRestoreItem(AReport, RelDbPath, TopFolder, FSize, True);
           end
           else
           begin
@@ -1468,7 +1632,9 @@ begin
             finally
               EntryStream.Free;
             end;
-            Inc(RestoredFiles);
+            FSize := GetFileSizeBytes(TargetFull);
+            Inc(AReport.RestoredFiles);
+            AppendRestoreItem(AReport, SafeRel, TopFolder, FSize, False);
           end;
         end
         else
@@ -1488,10 +1654,11 @@ begin
               EntryStream.Free;
             end;
 
+            TargetDbFull := TPath.Combine(TPath.Combine(RootFull, 'BD'), 'SYNDPONTO.FDB');
             if not RestoreSingleGbak(
               AGbakPath,
               TargetFull,
-              TPath.Combine(TPath.Combine(RootFull, 'BD'), 'SYNDPONTO.FDB'),
+              TargetDbFull,
               ADbUser,
               ADbPass,
               Err
@@ -1500,7 +1667,9 @@ begin
               AMsg := Err;
               Exit;
             end;
-            Inc(RestoredDbs);
+            FSize := GetFileSizeBytes(TargetDbFull);
+            Inc(AReport.RestoredDbs);
+            AppendRestoreItem(AReport, 'BD\SYNDPONTO.FDB', 'BD', FSize, True);
             Break;
           end;
         end;
@@ -1509,7 +1678,7 @@ begin
       Zip.Free;
     end;
 
-    if (RestoredDbs = 0) and (RestoredFiles = 0) then
+    if (AReport.RestoredDbs = 0) and (AReport.RestoredFiles = 0) then
     begin
       AMsg := 'Nenhum arquivo válido encontrado dentro do ZIP para restaurar.';
       Exit;
@@ -1517,7 +1686,7 @@ begin
 
     AMsg := Format(
       'Restauração concluída com sucesso em %s!%sBancos restaurados: %d  |  Arquivos restaurados: %d',
-      [RootFull, sLineBreak, RestoredDbs, RestoredFiles]
+      [RootFull, sLineBreak, AReport.RestoredDbs, AReport.RestoredFiles]
     );
     Result := True;
   finally

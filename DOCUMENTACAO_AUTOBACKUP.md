@@ -4,14 +4,13 @@ Aplicativo desktop em **Delphi 13 (VCL)** desenvolvido para realizar **backup au
 
 ---
 
-## 1. Visão Geral e Versões Disponíveis
+## 1. Visão Geral e Versão Oficial (v1.0.4)
 
-O projeto gera dois executáveis independentes (compatíveis com **UTF-8** e interface moderna em cards):
+A partir da **`v1.0.4`**, o projeto é distribuído exclusivamente na versão **32 bits** (compatível tanto com Windows 32 bits quanto Windows 64 bits):
 
 | Executável | Plataforma | Uso recomendado |
 | :--- | :--- | :--- |
-| `dist\AutoBackup_32bits.exe` | Windows 32 bits *(também roda em 64 bits)* | Ambientes legados / Firebird 32 bits |
-| `dist\AutoBackup_64bits.exe` | Windows 64 bits | Servidores modernos / Firebird 64 bits |
+| `dist\AutoBackup_32bits.exe` | Windows 32 bits *(também roda em 64 bits)* | Versão única oficial do aplicativo |
 
 > **Observação:** mesmo se a arquitetura do `.exe` divergir da arquitetura do Firebird instalado, o backup e a leitura do **CNPJ** continuam funcionando normalmente (via `gbak.exe`, `gfix.exe` e *fallback* por `isql.exe`).
 
@@ -19,7 +18,7 @@ O projeto gera dois executáveis independentes (compatíveis com **UTF-8** e int
 
 ## 2. Interface e Funcionalidades
 
-O aplicativo possui **duas abas** e exige **execução como Administrador** + **Senha do Dia** para abrir a interface gráfica (execuções agendadas em segundo plano com `--background` não exibem janela e não exigem senha).
+O aplicativo possui **três abas** (`Backup e Serviço`, `Restauração` e `E-mail (SMTP)`) e exige **execução como Administrador** + **Senha do Dia** para abrir a interface gráfica (execuções em segundo plano com `--service` / `--background` não exibem janela e não exigem senha).
 
 ### 2.1 Aba `Backup e Serviço`
 - **Serviço Windows de Backup (nativo no próprio `.exe`, `--service`):**
@@ -42,7 +41,19 @@ O aplicativo possui **duas abas** e exige **execução como Administrador** + **
 ### 2.2 Aba `Restauração`
 - **Arquivo de Origem:** aceita arquivos `.zip`, `.fbk` ou `.gbak`.
 - **`Validar Arquivo`:** testa a integridade do backup em uma pasta temporária (`%TEMP%`), executando `TZipFile.IsValid` (para `.zip`) e restauração de teste (`gbak -c -Z`) sem alterar o banco em produção.
-- **`Iniciar Restauração`:** exige **Senha do Dia** antes de restaurar os arquivos na raiz do sistema.
+- **`Iniciar Restauração`:** exige **Senha do Dia** antes de restaurar os arquivos na raiz do sistema e, ao concluir, abre uma **tela de detalhamento** listando todas as pastas, arquivos/bancos restaurados, tipo e tamanho.
+
+### 2.3 Aba `E-mail (SMTP)`
+- Envio de backup e alertas de integridade por **SMTP nativo do Windows** (PowerShell + .NET/SChannel — **zero DLLs OpenSSL externas**), suportando **STARTTLS (587)**, **SSL implícito (465)** e **sem criptografia (25)**.
+- **Presets rápidos:** Gmail, Outlook / Office 365, Yahoo, Locaweb e Personalizado.
+- **Senha criptografada:** armazenada com **Windows DPAPI** (`PROTECT` + ACL restrita) em `BKP\BKPAGENDA.INI`; em tempo de envio trafega apenas via variável de ambiente (`AUTOBKP_SMTP_PASS`), nunca em disco ou na linha de comando.
+- **Cópia / Destino** e **Contato do suporte** (incluído automaticamente no e-mail de alerta quando houver corrupção).
+- **Botões:** `Salvar Config. E-mail` e `Testar Envio SMTP`.
+
+### 2.4 Logs Individuais (`historico_autobkp\`)
+- O próprio aplicativo cria automaticamente a pasta **`<Raiz>\historico_autobkp\`**.
+- Cada movimentação (inicialização, acesso, início/conclusão/erro de backup, **backup corrompido**, restauração, serviço Windows, SMTP, Dropbox e atualização) gera **seu próprio arquivo `.log` individual** (`YYYY-MM-DD_HH-NN-SS-ZZZ_<SEQ>_<EVENTO>.log`), facilitando auditoria e envio de anexos em alertas.
+- Botão **`Logs`** na aba `Backup e Serviço` abre a pasta `historico_autobkp\` diretamente no Explorer.
 
 ### 2.3 Atalhos de Teclado
 - **`F5`** — Atualizar status do serviço
@@ -72,10 +83,11 @@ Executado da mesma forma no modo **manual** e no modo **automático agendado (`-
    - Executa `gfix -v -full` (registrando aviso `WARN` no log caso seja ignorado por *lock*, *timeout* ou ausência do `gfix.exe`).
    - Executa `gbak -backup -g -Z` usando credenciais em variáveis de ambiente (`ISC_USER` / `ISC_PASSWORD`, nunca expostas na linha de comando).
    - Confirma que o `.fbk` existe e tem tamanho `> 0` bytes.
-5. **Compactação e verificação estrutural:**
+5. **Compactação e verificação real de integridade:**
    - Empacota `.fbk`, arquivo de versão (`Versao_SyndPonto_<CNPJ>.txt` contendo `SISTEMA=SyndPonto`, `EMPRESA`, `CNPJ`, `VERSAO_SISTEMA` e `DATA_BACKUP`), pastas padrão e eventuais pastas extras (`+`) em `.syn`.
    - Renomeia para `<Nome>_<CNPJ>_<dd-mm-yyyy_hh-nn-ss>_BKP<seq>.zip`.
-   - Valida o `.zip` com `TZipFile.IsValid` e confirma `FileCount > 0`.
+   - Valida o `.zip` com `TZipFile.IsValid`, lê **todos os streams internos** para detectar falhas de CRC/compressão e executa **teste real de restauração temporária (`gbak -c -Z`)** do `.fbk` dentro do `.zip`.
+   - **Se estiver corrompido:** descarta o `.zip` inválido (não sobe para o Dropbox), grava um log individual `*_BACKUP_CORROMPIDO.log` em `historico_autobkp\` e, se o SMTP estiver ativo, envia automaticamente um **alerta crítico por e-mail** orientando o cliente a entrar em contato com o suporte técnico da empresa.
 6. **Retenção local:** remove backups antigos conforme `Manter backups (dias)`.
 7. **Envio automático para o Dropbox (`uDropbox`):**
    - Renova o token automaticamente via OAuth2 (`refresh_token`) com `Content-Type: application/x-www-form-urlencoded`.
@@ -124,7 +136,8 @@ Do cliente, o app usa apenas o que já existe na instalação do **SyndPonto / F
 | `BKP\BKPAGENDA.INI` | Configurações do backup, dias, horários e eventuais credenciais protegidas via **Windows DPAPI + ACL restrita**. |
 | `BKP\BKPAUTOMATICO.INI` | Data do último backup, último envio ao Dropbox, sequencial e flags (`BACKUP_DROPBOX_DESATIVADO`, `BACKUP_DROPBOX_FORCADO`). |
 | `BKP\Message\backup-imediato.syn` | Marcador interno de disparo manual. |
-| `AutoBkp\*.log` / `Historico\` | Logs de operação e auditoria. |
+| `historico_autobkp\*.log` | Logs individuais (um arquivo por movimentação: inicialização, backup, corrupção, restauração, serviço, SMTP, etc.). |
+| `AutoBkp\` | Pasta legada de compatibilidade (se presente). |
 
 ---
 
@@ -149,8 +162,7 @@ Do cliente, o app usa apenas o que já existe na instalação do **SyndPonto / F
 1. Abra `SyndPontoUtils.dproj` no **Delphi 13**.
 2. Pressione **`Ctrl+Alt+F11`** para abrir o painel **`Projects`**.
 3. Expanda **`SyndPontoUtils.exe` → `Target Platforms`**:
-   - Duplo clique em **`Windows 32-bit`** → **`Shift+F9`** → gera **`dist\AutoBackup_32bits.exe`**.
-   - Duplo clique em **`Windows 64-bit`** → **`Shift+F9`** → gera **`dist\AutoBackup_64bits.exe`**.
+   - Duplo clique em **`Windows 32-bit`** → **`Shift+F9`** → gera **`dist\AutoBackup_32bits.exe`** (versão única oficial).
 4. Mantenha todos os arquivos `.pas` / `.dpr` / `.inc` salvos em **UTF-8 com BOM** (`EF BB BF`) para preservar corretamente a acentuação.
 
 ---
@@ -189,7 +201,7 @@ python publish_update.py --notes "Descrição das melhorias"
    ```text
    /BackupSyndPonto/_Atualizacao/Historico/AutoBackup_v<versao_anterior>.zip
    ```
-2. **Publicação segura:** envia `AutoBackup_32bits.exe`, `AutoBackup_64bits.exe` e, por último, `version.json` (com SHA-256 de ambos).
+2. **Publicação segura:** envia `AutoBackup_32bits.exe` (versão única oficial) e, por último, `version.json` (com SHA-256).
 3. **Flags úteis:**
    - `--archive-only`: apenas arquiva em ZIP a versão atualmente publicada no Dropbox (sem enviar nova versão).
    - `--no-archive`: publica sem arquivar a versão anterior.

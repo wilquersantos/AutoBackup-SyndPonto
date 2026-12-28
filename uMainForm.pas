@@ -24,10 +24,12 @@ uses
   Vcl.ExtCtrls,
   Vcl.Dialogs,
   Vcl.FileCtrl,
-  uConfig;
+  Vcl.ComCtrls,
+  uConfig,
+  uBackupEngine;
 
 const
-  APP_VERSION = '1.0.3';
+  APP_VERSION = '1.0.4';
   APP_AUTHOR  = 'Wilquer Santos';
 
   // Paleta moderna (formato BGR Delphi: $00BBGGRR)
@@ -129,9 +131,9 @@ type
     // Cabeçalho
     FBtnCheckUpdate: TUiButton;
 
-    // Navegação (apenas 2 abas: Backup e Restauração)
-    FTabButtons: array[0..1] of TUiButton;
-    FPages: array[0..1] of TPanel;
+    // Navegação (3 abas: Backup, Restauração e E-mail SMTP)
+    FTabButtons: array[0..2] of TUiButton;
+    FPages: array[0..2] of TPanel;
 
     // Aba Backup
     FCardBkpSvc: TCardPanel;
@@ -156,12 +158,28 @@ type
     FTimeChecks: array[0..23] of TCheckBox;
     FLblLastBackup: TLabel;
     FBtnRefresh: TUiButton;
+    FBtnOpenLogs: TUiButton;
     FBtnRunBackup: TUiButton;
 
     // Aba Restauração
     FEdtRestoreSrc: TEdit;
     FBtnValidateRestore: TUiButton;
     FBtnRunRestore: TUiButton;
+
+    // Aba E-mail (SMTP)
+    FChkSmtpEnabled: TCheckBox;
+    FCmbSmtpPreset: TComboBox;
+    FEdtSmtpHost: TEdit;
+    FEdtSmtpPort: TEdit;
+    FCmbSmtpSecurity: TComboBox;
+    FEdtSmtpUser: TEdit;
+    FEdtSmtpPass: TEdit;
+    FChkShowSmtpPass: TCheckBox;
+    FEdtSmtpCopy: TEdit;
+    FEdtSupportContact: TEdit;
+    FChkSmtpAttachBackup: TCheckBox;
+    FBtnSaveSmtp: TUiButton;
+    FBtnTestSmtp: TUiButton;
 
     // Barra de status
     FStatusDot: TShape;
@@ -173,6 +191,7 @@ type
     procedure BuildStatusBar;
     procedure BuildBackupTab;
     procedure BuildRestoreTab;
+    procedure BuildSmtpTab;
     procedure SwitchPage(AIndex: Integer);
     procedure PopulateFromConfig;
     procedure ReadControlsToConfig(out ACfg: TAppConfig);
@@ -191,6 +210,7 @@ type
     procedure OnFormShow(Sender: TObject);
     procedure OnCheckUpdateClick(Sender: TObject);
     procedure OnRefreshClick(Sender: TObject);
+    procedure OnOpenLogsClick(Sender: TObject);
     procedure OnDestExit(Sender: TObject);
     procedure OnBrowseDest(Sender: TObject);
     procedure OnAddExtraFolder(Sender: TObject);
@@ -203,6 +223,11 @@ type
     procedure OnRemoveService(Sender: TObject);
     procedure OnRunManualBackup(Sender: TObject);
     procedure OnRunManualRestore(Sender: TObject);
+    procedure OnSmtpPresetChange(Sender: TObject);
+    procedure OnSmtpSecurityChange(Sender: TObject);
+    procedure OnShowSmtpPassClick(Sender: TObject);
+    procedure OnSaveSmtpClick(Sender: TObject);
+    procedure OnTestSmtpClick(Sender: TObject);
   protected
     procedure CreateParams(var Params: TCreateParams); override;
   public
@@ -217,7 +242,7 @@ uses
   uMutex,
   uSecrets,
   uVolumeHelper,
-  uBackupEngine,
+  uRemoteSender,
   uServiceManager,
   uWindowsService,
   uUpdater,
@@ -246,6 +271,10 @@ type
       AOwner: TComponent;
       const ACurrentVer, ALatestVer, ANotes: string
     ): Boolean;
+    class procedure ShowRestoreDetails(
+      AOwner: TComponent;
+      const AReport: TRestoreReport
+    );
   end;
 
 { TUiButton }
@@ -1081,6 +1110,206 @@ begin
   end;
 end;
 
+function FormatBytesHuman(ABytes: Int64): string;
+begin
+  if ABytes >= Int64(1024) * 1024 * 1024 then
+    Result := FormatFloat('0.00', ABytes / (1024.0 * 1024.0 * 1024.0)) + ' GB'
+  else if ABytes >= 1024 * 1024 then
+    Result := FormatFloat('0.00', ABytes / (1024.0 * 1024.0)) + ' MB'
+  else if ABytes >= 1024 then
+    Result := FormatFloat('0.0', ABytes / 1024.0) + ' KB'
+  else
+    Result := IntToStr(ABytes) + ' B';
+end;
+
+class procedure TStyledDialogHelper.ShowRestoreDetails(
+  AOwner: TComponent;
+  const AReport: TRestoreReport
+);
+const
+  DLG_W = 720;
+  BODY_L = 20;
+  BODY_W = DLG_W - 40;
+var
+  Helper: TStyledDialogHelper;
+  Dlg: TForm;
+  Hdr, BadgeBg, Footer, TopLine: TPanel;
+  BadgeCircle: TShape;
+  BadgeGlyph, LblFolders: TLabel;
+  CardDb, CardFiles, CardFolders, CardSize, CardSrc: TCardPanel;
+  Lv: TListView;
+  Col: TListColumn;
+  LI: TListItem;
+  Folders: TStringList;
+  FoldersSummary: string;
+  I: Integer;
+  BtnOpen, BtnClose: TUiButton;
+begin
+  Helper := TStyledDialogHelper.Create;
+  Dlg := TForm.CreateNew(AOwner);
+  Folders := TStringList.Create;
+  try
+    Folders.Sorted := True;
+    Folders.Duplicates := dupIgnore;
+    Folders.CaseSensitive := False;
+    for I := 0 to High(AReport.Items) do
+      if Trim(AReport.Items[I].FolderGroup) <> '' then
+        Folders.Add(AReport.Items[I].FolderGroup);
+
+    FoldersSummary := '';
+    for I := 0 to Folders.Count - 1 do
+    begin
+      if FoldersSummary <> '' then
+        FoldersSummary := FoldersSummary + ', ';
+      FoldersSummary := FoldersSummary + Folders[I];
+    end;
+    if FoldersSummary = '' then
+      FoldersSummary := 'Nenhuma pasta';
+
+    Helper.FDialog := Dlg;
+    Helper.FTargetFile := TPath.Combine(AReport.TargetRoot, 'BD');
+
+    Dlg.Caption := 'Detalhamento da Restauração — AutoBackup';
+    Dlg.BorderStyle := bsDialog;
+    Dlg.Position := poScreenCenter;
+    Dlg.ClientWidth := DLG_W;
+    Dlg.ClientHeight := 536;
+    Dlg.Color := CLR_BG;
+    Dlg.Font.Name := 'Segoe UI';
+    Dlg.Font.Size := 9;
+    Dlg.KeyPreview := True;
+    Dlg.OnKeyDown := Helper.OnDlgKeyDown;
+    if not Application.Icon.Empty then
+      Dlg.Icon.Assign(Application.Icon);
+
+    Hdr := TPanel.Create(Dlg);
+    Hdr.Parent := Dlg;
+    Hdr.Left := 0; Hdr.Top := 0; Hdr.Width := DLG_W; Hdr.Height := 70;
+    Hdr.BevelOuter := bvNone;
+    Hdr.ParentBackground := False;
+    Hdr.Color := CLR_GREEN;
+
+    BadgeBg := TPanel.Create(Hdr);
+    BadgeBg.Parent := Hdr;
+    BadgeBg.Left := 20; BadgeBg.Top := 15; BadgeBg.Width := 40; BadgeBg.Height := 40;
+    BadgeBg.BevelOuter := bvNone;
+    BadgeBg.ParentBackground := False;
+    BadgeBg.Color := CLR_GREEN;
+
+    BadgeCircle := TShape.Create(BadgeBg);
+    BadgeCircle.Parent := BadgeBg;
+    BadgeCircle.Shape := stCircle;
+    BadgeCircle.Left := 0; BadgeCircle.Top := 0; BadgeCircle.Width := 40; BadgeCircle.Height := 40;
+    BadgeCircle.Brush.Color := clWhite;
+    BadgeCircle.Pen.Color := clWhite;
+
+    BadgeGlyph := MakeLabel(BadgeBg, 0, 0, 40, 40, '✓', 15, True, CLR_GREEN);
+    BadgeGlyph.Alignment := taCenter;
+    BadgeGlyph.Transparent := True;
+
+    MakeLabel(Hdr, 74, 13, DLG_W - 94, 24, 'Restauração Concluída — Detalhamento', 13, True, clWhite).Transparent := True;
+    MakeLabel(Hdr, 74, 37, DLG_W - 94, 18, 'Destino: ' + AReport.TargetRoot, 9, False, $00F2FAF2).Transparent := True;
+
+    // 4 cards de resumo
+    CardDb := TCardPanel.CreateCard(Dlg, Dlg, BODY_L, 84, 160, 58, True);
+    CardDb.AccentColor := CLR_BRAND;
+    MakeLabel(CardDb, 16, 8, 132, 16, 'BANCOS (.FDB)', 7, True, CLR_MUTED).Transparent := True;
+    MakeLabel(CardDb, 16, 26, 132, 24, IntToStr(AReport.RestoredDbs), 14, True, CLR_BRAND).Transparent := True;
+
+    CardFiles := TCardPanel.CreateCard(Dlg, Dlg, BODY_L + 172, 84, 160, 58, False);
+    MakeLabel(CardFiles, 14, 8, 132, 16, 'ARQUIVOS', 7, True, CLR_MUTED).Transparent := True;
+    MakeLabel(CardFiles, 14, 26, 132, 24, IntToStr(AReport.RestoredFiles), 14, True, CLR_TEXT).Transparent := True;
+
+    CardFolders := TCardPanel.CreateCard(Dlg, Dlg, BODY_L + 344, 84, 160, 58, False);
+    MakeLabel(CardFolders, 14, 8, 132, 16, 'PASTAS', 7, True, CLR_MUTED).Transparent := True;
+    MakeLabel(CardFolders, 14, 26, 132, 24, IntToStr(Folders.Count), 14, True, CLR_TEXT).Transparent := True;
+
+    CardSize := TCardPanel.CreateCard(Dlg, Dlg, BODY_L + 516, 84, 164, 58, True);
+    CardSize.AccentColor := CLR_GREEN;
+    MakeLabel(CardSize, 16, 8, 134, 16, 'TAMANHO TOTAL', 7, True, CLR_MUTED).Transparent := True;
+    MakeLabel(CardSize, 16, 26, 134, 24, FormatBytesHuman(AReport.TotalBytes), 12, True, CLR_GREEN).Transparent := True;
+
+    // Origem e pastas restauradas
+    CardSrc := TCardPanel.CreateCard(Dlg, Dlg, BODY_L, 152, BODY_W, 50, False);
+    MakeLabel(CardSrc, 14, 6, BODY_W - 28, 16, 'PASTAS RESTAURADAS', 7, True, CLR_MUTED).Transparent := True;
+    LblFolders := MakeLabel(CardSrc, 14, 22, BODY_W - 28, 22, FoldersSummary, 9, True, CLR_BRAND);
+    LblFolders.Hint := 'Origem: ' + AReport.SourceFile;
+    LblFolders.ShowHint := True;
+    LblFolders.Transparent := True;
+
+    MakeLabel(Dlg, BODY_L, 210, BODY_W, 18, 'CONTEÚDO RESTAURADO (PASTAS E ARQUIVOS):', 8, True, CLR_MUTED);
+
+    Lv := TListView.Create(Dlg);
+    Lv.Parent := Dlg;
+    Lv.Left := BODY_L;
+    Lv.Top := 230;
+    Lv.Width := BODY_W;
+    Lv.Height := 236;
+    Lv.ViewStyle := vsReport;
+    Lv.ReadOnly := True;
+    Lv.RowSelect := True;
+    Lv.GridLines := True;
+    Lv.Font.Name := 'Segoe UI';
+    Lv.Font.Size := 8;
+
+    Col := Lv.Columns.Add; Col.Caption := 'Pasta'; Col.Width := 130;
+    Col := Lv.Columns.Add; Col.Caption := 'Arquivo / Conteúdo'; Col.Width := 342;
+    Col := Lv.Columns.Add; Col.Caption := 'Tipo'; Col.Width := 108;
+    Col := Lv.Columns.Add; Col.Caption := 'Tamanho'; Col.Width := 80; Col.Alignment := taRightJustify;
+
+    Lv.Items.BeginUpdate;
+    try
+      for I := 0 to High(AReport.Items) do
+      begin
+        LI := Lv.Items.Add;
+        LI.Caption := AReport.Items[I].FolderGroup;
+        LI.SubItems.Add(AReport.Items[I].RelPath);
+        if AReport.Items[I].IsDatabase then
+          LI.SubItems.Add('Banco Firebird')
+        else
+          LI.SubItems.Add('Arquivo');
+        LI.SubItems.Add(FormatBytesHuman(AReport.Items[I].SizeBytes));
+      end;
+    finally
+      Lv.Items.EndUpdate;
+    end;
+
+    Footer := TPanel.Create(Dlg);
+    Footer.Parent := Dlg;
+    Footer.Left := 0; Footer.Top := 478; Footer.Width := DLG_W; Footer.Height := 58;
+    Footer.BevelOuter := bvNone;
+    Footer.ParentBackground := False;
+    Footer.Color := clWhite;
+
+    TopLine := TPanel.Create(Footer);
+    TopLine.Parent := Footer;
+    TopLine.Left := 0; TopLine.Top := 0; TopLine.Width := DLG_W; TopLine.Height := 1;
+    TopLine.BevelOuter := bvNone;
+    TopLine.ParentBackground := False;
+    TopLine.Color := CLR_BORDER;
+
+    BtnOpen := TUiButton.CreateStyled(
+      Dlg, Footer, 20, 12, 160, 34,
+      'Abrir Pasta Destino',
+      CLR_NEUTRAL_BG, CLR_NEUTRAL_HOV, CLR_TEXT, CLR_BORDER
+    );
+    BtnOpen.OnClick := Helper.OnOpenFolderClick;
+
+    BtnClose := TUiButton.CreateStyled(
+      Dlg, Footer, DLG_W - 140, 12, 120, 34,
+      'Fechar',
+      CLR_GREEN, CLR_GREEN_HOVER, clWhite, clNone
+    );
+    BtnClose.OnClick := Helper.OnOkClick;
+
+    Dlg.ShowModal;
+  finally
+    Folders.Free;
+    Dlg.Free;
+    Helper.Free;
+  end;
+end;
+
 function PromptCredentials(AOwner: TComponent; out AUser, APass: string): Boolean;
 var
   Dlg: TForm;
@@ -1157,7 +1386,7 @@ begin
 
   FCfg := LoadAppConfig(Migrated);
 
-  Caption := 'AutoBackup v' + APP_VERSION + ' (' + {$IFDEF WIN64}'64 bits'{$ELSE}'32 bits'{$ENDIF} + ') — By: ' + APP_AUTHOR;
+  Caption := 'AutoBackup v' + APP_VERSION + ' (32 bits) — By: ' + APP_AUTHOR;
   BorderStyle := bsSingle;
   BorderIcons := [biSystemMenu, biMinimize];
   Position := poScreenCenter;
@@ -1240,7 +1469,7 @@ begin
   BuildHeader;
   BuildNavBar;
 
-  for I := 0 to 1 do
+  for I := 0 to 2 do
   begin
     FPages[I] := TPanel.Create(Self);
     FPages[I].Parent := Self;
@@ -1256,6 +1485,7 @@ begin
 
   BuildBackupTab;
   BuildRestoreTab;
+  BuildSmtpTab;
   BuildStatusBar;
 end;
 
@@ -1302,7 +1532,7 @@ begin
   FBtnCheckUpdate.Font.Size := 8;
   FBtnCheckUpdate.OnClick := OnCheckUpdateClick;
 
-  LblBadge := MakeLabel(Hdr, ClientWidth - 154, 20, 134, 22, 'v' + APP_VERSION + '  •  ' + {$IFDEF WIN64}'64 bits'{$ELSE}'32 bits'{$ENDIF}, 8, True, $00F3E8DC);
+  LblBadge := MakeLabel(Hdr, ClientWidth - 154, 20, 134, 22, 'v' + APP_VERSION + '  •  32 bits', 8, True, $00F3E8DC);
   LblBadge.Alignment := taCenter;
   LblBadge.Transparent := False;
   LblBadge.Color := CLR_BRAND;
@@ -1331,6 +1561,9 @@ begin
 
   FTabButtons[1] := TUiButton.CreateTab(Self, Nav, 172, 150, 'Restauração', 1);
   FTabButtons[1].OnClick := OnTabClick;
+
+  FTabButtons[2] := TUiButton.CreateTab(Self, Nav, 326, 150, 'E-mail (SMTP)', 2);
+  FTabButtons[2].OnClick := OnTabClick;
 end;
 
 procedure TMainForm.BuildStatusBar;
@@ -1368,7 +1601,7 @@ var
   I: Integer;
 begin
   FActivePageIdx := AIndex;
-  for I := 0 to 1 do
+  for I := 0 to 2 do
   begin
     FPages[I].Visible := (I = AIndex);
     FTabButtons[I].ActiveTab := (I = AIndex);
@@ -1506,10 +1739,15 @@ begin
 
   // 5. Barra inferior de ações
   CardActions := TCardPanel.CreateCard(Self, Pg, 20, 424, ClientWidth - 40, 48, False);
-  FBtnRefresh := TUiButton.CreateStyled(Self, CardActions, 14, 8, 138, 32, 'Atualizar (F5)', CLR_NEUTRAL_BG, CLR_NEUTRAL_HOV, CLR_TEXT, CLR_BORDER);
+  FBtnRefresh := TUiButton.CreateStyled(Self, CardActions, 14, 8, 130, 32, 'Atualizar (F5)', CLR_NEUTRAL_BG, CLR_NEUTRAL_HOV, CLR_TEXT, CLR_BORDER);
   FBtnRefresh.OnClick := OnRefreshClick;
 
-  FLblLastBackup := MakeLabel(CardActions, 166, 8, 356, 32, 'Último backup: --', 8, False, CLR_MUTED);
+  FBtnOpenLogs := TUiButton.CreateStyled(Self, CardActions, 152, 8, 92, 32, 'Logs', CLR_NEUTRAL_BG, CLR_NEUTRAL_HOV, CLR_BRAND, CLR_BORDER);
+  FBtnOpenLogs.Hint := 'Abrir pasta historico_autobkp';
+  FBtnOpenLogs.ShowHint := True;
+  FBtnOpenLogs.OnClick := OnOpenLogsClick;
+
+  FLblLastBackup := MakeLabel(CardActions, 252, 8, 276, 32, 'Último backup: --', 8, False, CLR_MUTED);
   FLblLastBackup.Alignment := taCenter;
 
   FBtnRunBackup := TUiButton.CreateStyled(Self, CardActions, 536, 8, 228, 32, 'Fazer Backup Agora', CLR_BRAND, CLR_BRAND_HOVER, clWhite, clNone);
@@ -1544,12 +1782,114 @@ begin
   FBtnRunRestore := TUiButton.CreateStyled(Self, Card, 286, 152, 248, 38, 'Iniciar Restauração', CLR_AMBER, CLR_AMBER_HOVER, clWhite, clNone);
   FBtnRunRestore.OnClick := OnRunManualRestore;
 
-  CardInfo := TCardPanel.CreateCard(Self, Pg, 20, 248, ClientWidth - 40, 104, False);
+  CardInfo := TCardPanel.CreateCard(Self, Pg, 20, 248, ClientWidth - 40, 118, False);
   MakeLabel(CardInfo, 20, 14, 400, 20, 'COMO FUNCIONA', 8, True, CLR_MUTED);
   MakeLabel(
-    CardInfo, 20, 38, 740, 52,
+    CardInfo, 20, 38, 740, 68,
     '• Validar Arquivo: testa a integridade do backup em uma pasta temporária, sem alterar os dados em uso.' + sLineBreak +
-    '• Iniciar Restauração: exige a Senha do Dia antes de substituir os arquivos atuais.',
+    '• Iniciar Restauração: exige a Senha do Dia antes de substituir os arquivos atuais.' + sLineBreak +
+    '• Ao finalizar, exibe a tela de detalhamento listando todas as pastas e conteúdos restaurados.',
+    9, False, CLR_TEXT
+  ).WordWrap := True;
+end;
+
+procedure TMainForm.BuildSmtpTab;
+var
+  Pg: TPanel;
+  Card, CardInfo: TCardPanel;
+begin
+  Pg := FPages[2];
+
+  Card := TCardPanel.CreateCard(Self, Pg, 20, 16, ClientWidth - 40, 324, True);
+  Card.AccentColor := CLR_BRAND;
+
+  MakeLabel(Card, 24, 14, 540, 24, 'Envio de Backup e Alertas por E-mail (SMTP)', 12, True, CLR_TEXT);
+  MakeLabel(Card, 24, 38, 720, 18, 'A senha é armazenada criptografada (Windows DPAPI). Sem necessidade de DLLs externas.', 8, False, CLR_MUTED);
+
+  FChkSmtpEnabled := TCheckBox.Create(Card);
+  FChkSmtpEnabled.Parent := Card;
+  FChkSmtpEnabled.Left := 24; FChkSmtpEnabled.Top := 64; FChkSmtpEnabled.Width := 460;
+  FChkSmtpEnabled.Font.Style := [fsBold];
+  FChkSmtpEnabled.Caption := 'Ativar envio de backup e alertas de integridade por e-mail (SMTP)';
+
+  MakeLabel(Card, 24, 96, 130, 20, 'Provedor rápido:', 9, True, CLR_TEXT);
+  FCmbSmtpPreset := TComboBox.Create(Card);
+  FCmbSmtpPreset.Parent := Card;
+  FCmbSmtpPreset.Left := 156; FCmbSmtpPreset.Top := 94; FCmbSmtpPreset.Width := 230;
+  FCmbSmtpPreset.Style := csDropDownList;
+  FCmbSmtpPreset.Items.Add('Personalizado');
+  FCmbSmtpPreset.Items.Add('Gmail (TLS 587)');
+  FCmbSmtpPreset.Items.Add('Outlook / Office 365 (TLS 587)');
+  FCmbSmtpPreset.Items.Add('Yahoo (SSL 465)');
+  FCmbSmtpPreset.Items.Add('Locaweb (SSL 465)');
+  FCmbSmtpPreset.ItemIndex := 0;
+  FCmbSmtpPreset.OnChange := OnSmtpPresetChange;
+
+  MakeLabel(Card, 408, 96, 86, 20, 'Segurança:', 9, True, CLR_TEXT);
+  FCmbSmtpSecurity := TComboBox.Create(Card);
+  FCmbSmtpSecurity.Parent := Card;
+  FCmbSmtpSecurity.Left := 496; FCmbSmtpSecurity.Top := 94; FCmbSmtpSecurity.Width := 258;
+  FCmbSmtpSecurity.Style := csDropDownList;
+  FCmbSmtpSecurity.Items.Add('TLS / STARTTLS (porta 587)');
+  FCmbSmtpSecurity.Items.Add('SSL implícito (porta 465)');
+  FCmbSmtpSecurity.Items.Add('Sem criptografia (porta 25)');
+  FCmbSmtpSecurity.OnChange := OnSmtpSecurityChange;
+
+  MakeLabel(Card, 24, 130, 130, 20, 'Servidor SMTP:', 9, True, CLR_TEXT);
+  FEdtSmtpHost := TEdit.Create(Card);
+  FEdtSmtpHost.Parent := Card;
+  FEdtSmtpHost.Left := 156; FEdtSmtpHost.Top := 128; FEdtSmtpHost.Width := 420; FEdtSmtpHost.Height := 25;
+
+  MakeLabel(Card, 594, 130, 54, 20, 'Porta:', 9, True, CLR_TEXT);
+  FEdtSmtpPort := TEdit.Create(Card);
+  FEdtSmtpPort.Parent := Card;
+  FEdtSmtpPort.Left := 650; FEdtSmtpPort.Top := 128; FEdtSmtpPort.Width := 104; FEdtSmtpPort.Height := 25;
+
+  MakeLabel(Card, 24, 164, 130, 20, 'E-mail (remetente):', 9, True, CLR_TEXT);
+  FEdtSmtpUser := TEdit.Create(Card);
+  FEdtSmtpUser.Parent := Card;
+  FEdtSmtpUser.Left := 156; FEdtSmtpUser.Top := 162; FEdtSmtpUser.Width := 270; FEdtSmtpUser.Height := 25;
+
+  MakeLabel(Card, 440, 164, 52, 20, 'Senha:', 9, True, CLR_TEXT);
+  FEdtSmtpPass := TEdit.Create(Card);
+  FEdtSmtpPass.Parent := Card;
+  FEdtSmtpPass.Left := 496; FEdtSmtpPass.Top := 162; FEdtSmtpPass.Width := 190; FEdtSmtpPass.Height := 25;
+  FEdtSmtpPass.PasswordChar := '*';
+
+  FChkShowSmtpPass := TCheckBox.Create(Card);
+  FChkShowSmtpPass.Parent := Card;
+  FChkShowSmtpPass.Left := 692; FChkShowSmtpPass.Top := 164; FChkShowSmtpPass.Width := 68;
+  FChkShowSmtpPass.Caption := 'Mostrar';
+  FChkShowSmtpPass.OnClick := OnShowSmtpPassClick;
+
+  MakeLabel(Card, 24, 198, 130, 20, 'Cópia / Destino:', 9, True, CLR_TEXT);
+  FEdtSmtpCopy := TEdit.Create(Card);
+  FEdtSmtpCopy.Parent := Card;
+  FEdtSmtpCopy.Left := 156; FEdtSmtpCopy.Top := 196; FEdtSmtpCopy.Width := 270; FEdtSmtpCopy.Height := 25;
+
+  MakeLabel(Card, 440, 198, 114, 20, 'Contato suporte:', 9, True, CLR_TEXT);
+  FEdtSupportContact := TEdit.Create(Card);
+  FEdtSupportContact.Parent := Card;
+  FEdtSupportContact.Left := 556; FEdtSupportContact.Top := 196; FEdtSupportContact.Width := 198; FEdtSupportContact.Height := 25;
+
+  FChkSmtpAttachBackup := TCheckBox.Create(Card);
+  FChkSmtpAttachBackup.Parent := Card;
+  FChkSmtpAttachBackup.Left := 24; FChkSmtpAttachBackup.Top := 230; FChkSmtpAttachBackup.Width := 580;
+  FChkSmtpAttachBackup.Caption := 'Anexar o arquivo de backup (.zip) no e-mail (respeita limite de 25 MB por parte)';
+
+  FBtnSaveSmtp := TUiButton.CreateStyled(Self, Card, 24, 268, 220, 36, 'Salvar Config. E-mail', CLR_BRAND, CLR_BRAND_HOVER, clWhite, clNone);
+  FBtnSaveSmtp.OnClick := OnSaveSmtpClick;
+
+  FBtnTestSmtp := TUiButton.CreateStyled(Self, Card, 258, 268, 220, 36, 'Testar Envio SMTP', clWhite, CLR_BRAND_SOFT, CLR_BRAND, CLR_BRAND);
+  FBtnTestSmtp.OnClick := OnTestSmtpClick;
+
+  CardInfo := TCardPanel.CreateCard(Self, Pg, 20, 354, ClientWidth - 40, 116, False);
+  MakeLabel(CardInfo, 20, 12, 460, 20, 'ALERTA DE INTEGRIDADE E SEGURANÇA', 8, True, CLR_MUTED);
+  MakeLabel(
+    CardInfo, 20, 34, 740, 72,
+    '• A cada backup, o sistema verifica a integridade do arquivo ZIP e realiza teste real do banco (.fbk).' + sLineBreak +
+    '• Se o backup estiver corrompido, ele é descartado e o e-mail configurado recebe um alerta automático orientando o cliente a entrar em contato com o suporte.' + sLineBreak +
+    '• Para Gmail/Outlook, utilize uma Senha de App (não a senha normal da conta).',
     9, False, CLR_TEXT
   ).WordWrap := True;
 end;
@@ -1597,6 +1937,26 @@ begin
     FDayChecks[I].Checked := FCfg.DiasMarcados[I];
   for I := 0 to 23 do
     FTimeChecks[I].Checked := FCfg.HorariosMarcados[I];
+
+  // Aba E-mail (SMTP)
+  FChkSmtpEnabled.Checked := FCfg.RemoteEnabled;
+  FEdtSmtpHost.Text := FCfg.RemoteHost;
+  if FCfg.RemotePort > 0 then
+    FEdtSmtpPort.Text := IntToStr(FCfg.RemotePort)
+  else
+    FEdtSmtpPort.Text := '587';
+  if FCfg.RemoteSsl then
+    FCmbSmtpSecurity.ItemIndex := 1
+  else if FCfg.RemoteTls then
+    FCmbSmtpSecurity.ItemIndex := 0
+  else
+    FCmbSmtpSecurity.ItemIndex := 2;
+  FEdtSmtpUser.Text := FCfg.RemoteUser;
+  FEdtSmtpPass.Text := FCfg.RemotePassPlain;
+  FEdtSmtpCopy.Text := FCfg.RemoteCopy;
+  FEdtSupportContact.Text := FCfg.SupportContact;
+  FChkSmtpAttachBackup.Checked := FCfg.RemoteAttachBackup;
+
   UpdateLastBackupLabel;
 end;
 
@@ -1632,6 +1992,27 @@ begin
     ACfg.DiasMarcados[I] := FDayChecks[I].Checked;
   for I := 0 to 23 do
     ACfg.HorariosMarcados[I] := FTimeChecks[I].Checked;
+
+  // Aba E-mail (SMTP)
+  ACfg.RemoteEnabled := FChkSmtpEnabled.Checked;
+  ACfg.RemoteHost := Trim(FEdtSmtpHost.Text);
+  if not TryStrToInt(Trim(FEdtSmtpPort.Text), InitSec) or (InitSec <= 0) then
+  begin
+    case FCmbSmtpSecurity.ItemIndex of
+      1: InitSec := 465;
+      2: InitSec := 25;
+    else
+      InitSec := 587;
+    end;
+  end;
+  ACfg.RemotePort := InitSec;
+  ACfg.RemoteSsl := (FCmbSmtpSecurity.ItemIndex = 1);
+  ACfg.RemoteTls := (FCmbSmtpSecurity.ItemIndex = 0);
+  ACfg.RemoteUser := Trim(FEdtSmtpUser.Text);
+  ACfg.RemotePassPlain := FEdtSmtpPass.Text;
+  ACfg.RemoteCopy := Trim(FEdtSmtpCopy.Text);
+  ACfg.SupportContact := Trim(FEdtSupportContact.Text);
+  ACfg.RemoteAttachBackup := FChkSmtpAttachBackup.Checked;
 end;
 
 function TMainForm.EnsureDbCredentials(out ADbUser, ADbPass: string): Boolean;
@@ -1657,6 +2038,136 @@ end;
 procedure TMainForm.OnRefreshClick(Sender: TObject);
 begin
   CheckServiceStatus;
+end;
+
+procedure TMainForm.OnOpenLogsClick(Sender: TObject);
+var
+  Dir: string;
+begin
+  Dir := GetLogsDir;
+  if not TDirectory.Exists(Dir) then
+    TDirectory.CreateDirectory(Dir);
+  ShellExecuteW(0, 'open', PWideChar(Dir), nil, nil, SW_SHOWNORMAL);
+end;
+
+procedure TMainForm.OnSmtpPresetChange(Sender: TObject);
+begin
+  case FCmbSmtpPreset.ItemIndex of
+    1: // Gmail
+      begin
+        FEdtSmtpHost.Text := 'smtp.gmail.com';
+        FEdtSmtpPort.Text := '587';
+        FCmbSmtpSecurity.ItemIndex := 0;
+      end;
+    2: // Outlook / Office 365
+      begin
+        FEdtSmtpHost.Text := 'smtp.office365.com';
+        FEdtSmtpPort.Text := '587';
+        FCmbSmtpSecurity.ItemIndex := 0;
+      end;
+    3: // Yahoo
+      begin
+        FEdtSmtpHost.Text := 'smtp.mail.yahoo.com';
+        FEdtSmtpPort.Text := '465';
+        FCmbSmtpSecurity.ItemIndex := 1;
+      end;
+    4: // Locaweb
+      begin
+        FEdtSmtpHost.Text := 'email-ssl.com.br';
+        FEdtSmtpPort.Text := '465';
+        FCmbSmtpSecurity.ItemIndex := 1;
+      end;
+  end;
+end;
+
+procedure TMainForm.OnSmtpSecurityChange(Sender: TObject);
+begin
+  case FCmbSmtpSecurity.ItemIndex of
+    0: if (Trim(FEdtSmtpPort.Text) = '') or (Trim(FEdtSmtpPort.Text) = '465') or (Trim(FEdtSmtpPort.Text) = '25') then
+         FEdtSmtpPort.Text := '587';
+    1: if (Trim(FEdtSmtpPort.Text) = '') or (Trim(FEdtSmtpPort.Text) = '587') or (Trim(FEdtSmtpPort.Text) = '25') then
+         FEdtSmtpPort.Text := '465';
+    2: if (Trim(FEdtSmtpPort.Text) = '') or (Trim(FEdtSmtpPort.Text) = '587') or (Trim(FEdtSmtpPort.Text) = '465') then
+         FEdtSmtpPort.Text := '25';
+  end;
+end;
+
+procedure TMainForm.OnShowSmtpPassClick(Sender: TObject);
+begin
+  if FChkShowSmtpPass.Checked then
+    FEdtSmtpPass.PasswordChar := #0
+  else
+    FEdtSmtpPass.PasswordChar := '*';
+end;
+
+procedure TMainForm.OnSaveSmtpClick(Sender: TObject);
+begin
+  if FBusy then Exit;
+  ReadControlsToConfig(FCfg);
+  SaveAppConfig(FCfg);
+  LogEvent(
+    Format('Configuração SMTP salva (Ativo=%s, Servidor=%s:%d, Conta=%s).', [
+      BoolToStr(FCfg.RemoteEnabled, True), FCfg.RemoteHost, FCfg.RemotePort, FCfg.RemoteUser
+    ]),
+    'INFO',
+    'CONFIG_SMTP'
+  );
+  TStyledDialogHelper.Show(
+    Self, sdkSuccess, 'Configuração Salva!',
+    'Dados de e-mail (SMTP) salvos com segurança.',
+    'A senha foi armazenada criptografada (Windows DPAPI) em BKP\BKPAGENDA.INI.'
+  );
+end;
+
+procedure TMainForm.OnTestSmtpClick(Sender: TObject);
+var
+  CfgSnap: TAppConfig;
+begin
+  if FBusy then Exit;
+  ReadControlsToConfig(CfgSnap);
+  if (Trim(CfgSnap.RemoteHost) = '') or (Trim(CfgSnap.RemoteUser) = '') or (CfgSnap.RemotePassPlain = '') then
+  begin
+    TStyledDialogHelper.Show(
+      Self, sdkWarning, 'Dados Incompletos',
+      'Preencha os campos obrigatórios de e-mail.',
+      'Informe servidor SMTP, e-mail remetente e senha antes de testar.'
+    );
+    Exit;
+  end;
+
+  SaveAppConfig(CfgSnap);
+  FCfg := CfgSnap;
+  FBusy := True;
+  FBtnSaveSmtp.Enabled := False;
+  FBtnTestSmtp.Enabled := False;
+  UpdateStatus('Testando envio SMTP...', CLR_BRAND);
+
+  TThread.CreateAnonymousThread(
+    procedure
+    var
+      Ok: Boolean;
+      Msg: string;
+    begin
+      Ok := TestSmtpConnection(CfgSnap, Msg);
+      TThread.Queue(nil,
+        procedure
+        begin
+          FBusy := False;
+          CheckServiceStatus;
+          if Ok then
+          begin
+            UpdateStatus('Teste SMTP concluído com sucesso!', CLR_GREEN);
+            TStyledDialogHelper.Show(Self, sdkSuccess, 'SMTP Funcionando!', 'E-mail de teste enviado.', Msg);
+          end
+          else
+          begin
+            UpdateStatus('Falha no teste SMTP', CLR_RED);
+            TStyledDialogHelper.Show(Self, sdkError, 'Falha no SMTP', 'Não foi possível enviar o e-mail de teste.', Msg);
+          end;
+        end
+      );
+    end
+  ).Start;
 end;
 
 procedure TMainForm.OnCheckUpdateClick(Sender: TObject);
@@ -1868,6 +2379,21 @@ begin
   for I := 0 to 23 do
     FTimeChecks[I].Enabled := AEnabled;
   FBtnRunBackup.Enabled := AEnabled;
+
+  // Aba E-mail (SMTP)
+  FChkSmtpEnabled.Enabled := AEnabled;
+  FCmbSmtpPreset.Enabled := AEnabled;
+  FEdtSmtpHost.Enabled := AEnabled;
+  FEdtSmtpPort.Enabled := AEnabled;
+  FCmbSmtpSecurity.Enabled := AEnabled;
+  FEdtSmtpUser.Enabled := AEnabled;
+  FEdtSmtpPass.Enabled := AEnabled;
+  FChkShowSmtpPass.Enabled := AEnabled;
+  FEdtSmtpCopy.Enabled := AEnabled;
+  FEdtSupportContact.Enabled := AEnabled;
+  FChkSmtpAttachBackup.Enabled := AEnabled;
+  FBtnSaveSmtp.Enabled := AEnabled;
+  FBtnTestSmtp.Enabled := AEnabled;
 end;
 
 procedure TMainForm.CheckServiceStatus;
@@ -2275,11 +2801,12 @@ begin
     procedure
     var
       Lock: TSingleInstanceLock;
-      Ok, LockedOut: Boolean;
+      Ok, LockedOut, Corrupted: Boolean;
       Msg: string;
     begin
       LockedOut := False;
       Ok := False;
+      Corrupted := False;
       Msg := '';
       Lock := TSingleInstanceLock.Create(Prefix);
       try
@@ -2289,7 +2816,10 @@ begin
           Msg := 'Já existe um backup em andamento. Aguarde a conclusão.';
         end
         else
-          Ok := PerformBackup(CfgSnap, DbUser, DbPass, Msg);
+        begin
+          LogEvent('Iniciando backup manual em: ' + GetDefaultSystemDir, 'INFO', 'BACKUP_INICIO');
+          Ok := PerformBackupEx(CfgSnap, DbUser, DbPass, Msg, Corrupted);
+        end;
       finally
         Lock.Free;
       end;
@@ -2308,13 +2838,22 @@ begin
           begin
             UpdateLastBackupLabel;
             UpdateStatus('Backup concluído: ' + FormatDateTime('hh:nn:ss', Now), CLR_GREEN);
-            LogEvent('Backup manual concluído: ' + Msg, 'SUCESSO');
+            LogEvent('Backup manual concluído: ' + Msg, 'SUCESSO', 'BACKUP_OK');
             TStyledDialogHelper.Show(Self, sdkSuccess, 'Backup Concluído!', 'Cópia de segurança verificada com sucesso.', Msg);
+          end
+          else if Corrupted then
+          begin
+            UpdateStatus('BACKUP CORROMPIDO!', CLR_RED);
+            TStyledDialogHelper.Show(
+              Self, sdkError, 'Backup Corrompido!',
+              'A verificação de integridade detectou falha crítica.',
+              Msg
+            );
           end
           else
           begin
             UpdateStatus('Erro no backup', CLR_RED);
-            LogEvent('Falha no backup manual: ' + Msg, 'ERRO');
+            LogEvent('Falha no backup manual: ' + Msg, 'ERRO', 'BACKUP_ERRO');
             TStyledDialogHelper.Show(Self, sdkError, 'Falha no Backup', 'Não foi possível concluir a operação.', Msg);
           end;
         end
@@ -2347,15 +2886,16 @@ begin
   FBtnValidateRestore.Enabled := False;
   FBtnRunRestore.Enabled := False;
   UpdateStatus('Realizando restauração, aguarde...', CLR_BRAND);
-  LogEvent('Restauração manual iniciada. Origem: ' + SrcPath, 'INFO');
+  LogEvent('Restauração manual iniciada. Origem: ' + SrcPath, 'INFO', 'RESTAURACAO_INICIO');
 
   TThread.CreateAnonymousThread(
     procedure
     var
       Ok: Boolean;
       Msg: string;
+      Report: TRestoreReport;
     begin
-      Ok := PerformRestore(SrcPath, RootDir, GbakPath, DbUser, DbPass, Msg);
+      Ok := PerformRestoreEx(SrcPath, RootDir, GbakPath, DbUser, DbPass, Report, Msg);
       TThread.Queue(nil,
         procedure
         begin
@@ -2365,13 +2905,13 @@ begin
           if Ok then
           begin
             UpdateStatus('Restauração concluída: ' + FormatDateTime('hh:nn:ss', Now), CLR_GREEN);
-            LogEvent('Restauração concluída: ' + Msg, 'SUCESSO');
-            TStyledDialogHelper.Show(Self, sdkSuccess, 'Restauração Concluída!', 'Os arquivos foram restaurados com sucesso.', Msg);
+            LogEvent('Restauração concluída: ' + Msg, 'SUCESSO', 'RESTAURACAO_OK');
+            TStyledDialogHelper.ShowRestoreDetails(Self, Report);
           end
           else
           begin
             UpdateStatus('Erro na restauração', CLR_RED);
-            LogEvent('Falha na restauração: ' + Msg, 'ERRO');
+            LogEvent('Falha na restauração: ' + Msg, 'ERRO', 'RESTAURACAO_ERRO');
             TStyledDialogHelper.Show(Self, sdkError, 'Falha na Restauração', 'Não foi possível restaurar o backup.', Msg);
           end;
         end

@@ -6,10 +6,9 @@ para que todos os clientes detectem e baixem a atualização automaticamente.
 Lê as credenciais OAuth2 localmente de uSecretsLocal.inc (sem expor tokens),
 faz backup automático da versão anterior em ZIP no Dropbox
 (/BackupSyndPonto/_Atualizacao/Historico/AutoBackup_v<versao_anterior>.zip)
-e envia a nova versão:
+e envia a nova versão (somente 32 bits):
   - AutoBackup_32bits.exe
-  - AutoBackup_64bits.exe
-  - version.json (com versão, notas e SHA-256 de ambos os executáveis)
+  - version.json (com versão, notas e SHA-256)
 
 Uso:
   python publish_update.py
@@ -162,13 +161,14 @@ def archive_current_dropbox_version(token: str) -> str | None:
         return None
 
     old_f32 = str(old_manifest.get("file_32") or EXE_32).strip()
-    old_f64 = str(old_manifest.get("file_64") or EXE_64).strip()
+    old_f64 = str(old_manifest.get("file_64") or "").strip()
 
     print(f"Baixando versão atual v{old_ver} do Dropbox para gerar backup ZIP...")
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         zf.writestr("version.json", old_manifest_bytes)
-        for fname in (old_f32, old_f64):
+        targets = [old_f32] + ([old_f64] if old_f64 else [])
+        for fname in targets:
             raw = download_bytes(token, f"{DROPBOX_UPDATE_DIR}/{fname}")
             if raw:
                 zf.writestr(fname, raw)
@@ -208,22 +208,19 @@ def main() -> None:
         return
 
     path_32 = os.path.join(DIST_DIR, EXE_32)
-    path_64 = os.path.join(DIST_DIR, EXE_64)
-    for p in (path_32, path_64):
-        if not os.path.exists(p):
-            raise RuntimeError(f"Executável não encontrado: {p}. Compile Win32 e Win64 no Delphi 13 antes.")
+    if not os.path.exists(path_32):
+        raise RuntimeError(f"Executável não encontrado: {path_32}. Compile Windows 32-bit no Delphi 13 antes.")
 
     version = (args.version or detect_app_version()).strip()
     notes = args.notes if args.notes is not None else input("Notas da versão (opcional): ").strip()
 
-    print(f"Calculando SHA-256 para a versão {version}...")
+    print(f"Calculando SHA-256 para a versão {version} (32 bits)...")
     manifest = {
         "version": version,
+        "arch": "32bits",
         "notes": notes,
         "file_32": EXE_32,
         "sha256_32": sha256_file(path_32),
-        "file_64": EXE_64,
-        "sha256_64": sha256_file(path_64),
     }
     manifest_bytes = json.dumps(manifest, indent=2, ensure_ascii=False).encode("utf-8")
 
@@ -244,18 +241,17 @@ def main() -> None:
     if not args.no_archive:
         archive_current_dropbox_version(token)
 
-    for fname, fpath in ((EXE_32, path_32), (EXE_64, path_64)):
-        remote = f"{DROPBOX_UPDATE_DIR}/{fname}"
-        print(f"Enviando {fname} -> {remote} ...")
-        with open(fpath, "rb") as f:
-            upload_bytes(token, remote, f.read())
+    remote = f"{DROPBOX_UPDATE_DIR}/{EXE_32}"
+    print(f"Enviando {EXE_32} -> {remote} ...")
+    with open(path_32, "rb") as f:
+        upload_bytes(token, remote, f.read())
 
     # Envia version.json por último para que clientes só vejam a versão nova
-    # depois que ambos os executáveis já estiverem completos no Dropbox.
+    # depois que o executável já estiver completo no Dropbox.
     remote_json = f"{DROPBOX_UPDATE_DIR}/version.json"
     print(f"Enviando version.json -> {remote_json} ...")
     upload_bytes(token, remote_json, manifest_bytes)
-    print(f"\n[SUCESSO] Versão {version} publicada em {DROPBOX_UPDATE_DIR}!")
+    print(f"\n[SUCESSO] Versão {version} (32 bits) publicada em {DROPBOX_UPDATE_DIR}!")
 
 
 if __name__ == "__main__":

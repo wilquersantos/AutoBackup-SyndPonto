@@ -2,7 +2,7 @@
 
 {
   Auto-atualizador privado via Dropbox (/BackupSyndPonto/_Atualizacao/):
-    1. Lê version.json (versão mais recente, notas e SHA-256 dos executáveis Win32/Win64).
+    1. Lê version.json (versão mais recente, notas e SHA-256 do executável Win32).
     2. Compara semanticamente com APP_VERSION.
     3. Baixa o executável compatível com a bitagem atual para %TEMP%.
     4. Valida SHA-256 (System.Hash — zero OpenSSL) quando informado no JSON.
@@ -66,11 +66,7 @@ const
 
 function GetCurrentPlatformAssetName: string;
 begin
-  {$IFDEF WIN64}
-  Result := 'AutoBackup_64bits.exe';
-  {$ELSE}
   Result := 'AutoBackup_32bits.exe';
-  {$ENDIF}
 end;
 
 function ParseVersionParts(const AVer: string): TArray<Integer>;
@@ -170,13 +166,8 @@ begin
 
     AInfo.Notes := GetJsonString(Json, 'notes');
 
-    {$IFDEF WIN64}
-    FileKey := 'file_64';
-    HashKey := 'sha256_64';
-    {$ELSE}
     FileKey := 'file_32';
     HashKey := 'sha256_32';
-    {$ENDIF}
 
     AInfo.AssetName := GetJsonString(Json, FileKey, GetCurrentPlatformAssetName);
     AInfo.ExpectedSha256 := LowerCase(GetJsonString(Json, HashKey));

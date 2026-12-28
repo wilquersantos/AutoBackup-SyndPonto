@@ -183,7 +183,7 @@ begin
   LblCredit.Layout := tlCenter;
   LblCredit.Font.Size := 8;
   LblCredit.Font.Color := $007C6D62;
-  LblCredit.Caption := 'AutoBackup v1.0.3  •  By: Wilquer Santos';
+  LblCredit.Caption := 'AutoBackup v1.0.4 (32 bits)  •  By: Wilquer Santos';
 
   ActiveControl := FEdtPassword;
 end;

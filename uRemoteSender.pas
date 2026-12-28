@@ -1,34 +1,32 @@
 ﻿unit uRemoteSender;
 
 {
-  Envio remoto SMTP seguindo estritamente o relatório SyndataBackupConfig / SyndataBackupService:
-  - Suporta CONTA, COPIA (CC), HOST, PORTA (25, 465 SSL implícito, 587 TLS explícito), SSL, TLS, ACESSO.
-  - VOLUME: 'UNICO', '20', '10', '5', '1' (MB).
-  - Assuntos exatos:
-      Único: "%s - Segurança de Dados - arquivo único, %s"
-      Parte: "%s - Segurança de Dados - parte %d/%d, %s"
-      Log:   "%s - Segurança de Dados - parte %d/%d Log, %s"
-  - Fatiamento em streaming (1 MB), limpeza de temporários em try/finally, limite seguro 25 MB/anexo e timeout 30s.
+  Envio remoto SMTP 100% standalone (ZERO DLLs OpenSSL externas):
+  - Usa apenas recursos nativos do Windows (PowerShell + .NET Framework 4.x / SChannel):
+      * STARTTLS (porta 587) e sem criptografia (porta 25): System.Net.Mail.SmtpClient
+      * SSL implícito (porta 465): System.Net.Sockets.TcpClient + SslStream (TLS 1.2)
+  - A senha SMTP trafega EXCLUSIVAMENTE via variável de ambiente (AUTOBKP_SMTP_PASS),
+    nunca gravada em disco nem exposta na linha de comando.
+  - Suporta envio de backup (com fatiamento streaming se necessário), teste de conexão,
+    alerta genérico e alerta crítico de BACKUP CORROMPIDO orientando contato com o suporte.
 }
 
 interface
 
 uses
+  Winapi.Windows,
   System.SysUtils,
   System.Classes,
   System.IOUtils,
+  System.JSON,
   System.Generics.Collections,
-  IdSMTP,
-  IdMessage,
-  IdAttachmentFile,
-  IdSSLOpenSSL,
-  IdExplicitTLSClientServerBase,
   uConfig;
 
 const
   STREAM_BUFFER_SIZE = 1024 * 1024; // 1 MB
   MAX_SINGLE_ATTACHMENT_MB = 25;
-  SMTP_TIMEOUT_MS = 30000;
+  MAX_ALERT_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+  SMTP_TIMEOUT_MS = 60000;
 
 function ProcessRemoteSend(
   const AFilePath: string;
@@ -50,17 +48,36 @@ function SendAlertEmail(
   out AMsg: string
 ): Boolean;
 
+function SendCorruptionAlertEmail(
+  const ACfg: TAppConfig;
+  const AEmpresaLabel: string;
+  const ADetailMsg: string;
+  const ALogFilePath: string;
+  out AMsg: string
+): Boolean;
+
 implementation
 
 uses
-  uLogger;
+  uLogger,
+  uProcessRunner;
 
 function HasHeaderInjection(const S: string): Boolean;
 begin
   Result := (Pos(#13, S) > 0) or (Pos(#10, S) > 0) or (Pos(#0, S) > 0);
 end;
 
-procedure ValidateSmtpConfig(const ACfg: TAppConfig; out AHost, AUser, ACopy: string);
+function GetFileSizeBytesLocal(const APath: string): Int64;
+var
+  Attr: TWin32FileAttributeData;
+begin
+  Result := 0;
+  if not GetFileAttributesExW(PChar(APath), GetFileExInfoStandard, @Attr) then
+    Exit;
+  Result := (Int64(Attr.nFileSizeHigh) shl 32) or Int64(Attr.nFileSizeLow);
+end;
+
+procedure ValidateSmtpConfig(const ACfg: TAppConfig; out AHost, AUser, ACopy: string; out APort: Integer);
 begin
   AHost := Trim(ACfg.RemoteHost);
   AUser := Trim(ACfg.RemoteUser);
@@ -68,9 +85,19 @@ begin
   if (AHost = '') or HasHeaderInjection(AHost) then
     raise Exception.Create('Servidor SMTP inválido.');
   if (AUser = '') or HasHeaderInjection(AUser) then
-    raise Exception.Create('Endereço de e-mail (CONTA) inválido.');
+    raise Exception.Create('Endereço de e-mail remetente inválido.');
   if (ACopy <> '') and HasHeaderInjection(ACopy) then
-    raise Exception.Create('Endereço de cópia (COPIA) inválido.');
+    raise Exception.Create('Endereço de cópia (destino adicional) inválido.');
+  if ACfg.RemotePassPlain = '' then
+    raise Exception.Create('Senha SMTP não informada.');
+  if ACfg.RemotePort > 0 then
+    APort := ACfg.RemotePort
+  else if ACfg.RemoteSsl then
+    APort := 465
+  else if ACfg.RemoteTls then
+    APort := 587
+  else
+    APort := 25;
   if SameText(AHost, 'smtp.gmail.com') and (not ACfg.RemoteSsl) and (not ACfg.RemoteTls) then
     raise Exception.Create('O servidor smtp.gmail.com exige SSL (porta 465) ou TLS (porta 587).');
 end;
@@ -103,8 +130,6 @@ begin
       if (P <> '') and TFile.Exists(P) then
         TFile.Delete(P);
     except
-      on E: Exception do
-        LogEvent('Aviso: não foi possível remover parte temporária ' + ExtractFileName(P) + ': ' + E.Message, 'WARN');
     end;
   end;
 end;
@@ -137,7 +162,7 @@ begin
       Exit;
     end;
 
-    LogEvent(Format('Fatiando arquivo %s em partes de %d MB...', [ExtractFileName(AFilePath), AChunkMB]), 'INFO');
+    LogEvent(Format('Fatiando arquivo %s em partes de %d MB...', [ExtractFileName(AFilePath), AChunkMB]), 'INFO', 'SMTP_SPLIT');
     SetLength(Buf, STREAM_BUFFER_SIZE);
     PartNum := 1;
 
@@ -173,58 +198,245 @@ begin
       ACreatedParts.Add(PartName);
       Inc(PartNum);
     end;
-
-    LogEvent(Format('Arquivo fatiado em %d parte(s).', [AAllParts.Count]), 'INFO');
   finally
     Src.Free;
   end;
 end;
 
-function CreateConfiguredSmtp(
-  const ACfg: TAppConfig;
-  const AHost, AUser: string;
-  out ASSL: TIdSSLIOHandlerSocketOpenSSL
-): TIdSMTP;
+function BuildPowerShellSmtpScript: string;
+var
+  SB: TStringBuilder;
 begin
-  Result := TIdSMTP.Create(nil);
-  ASSL := nil;
-  Result.Host := AHost;
-  Result.Username := AUser;
-  Result.Password := ACfg.RemotePassPlain;
-  Result.ConnectTimeout := SMTP_TIMEOUT_MS;
-  Result.ReadTimeout := SMTP_TIMEOUT_MS;
+  SB := TStringBuilder.Create;
+  try
+    SB.AppendLine('param([string]$CfgFile)');
+    SB.AppendLine('$ErrorActionPreference = "Stop"');
+    SB.AppendLine('[Console]::OutputEncoding = [System.Text.Encoding]::UTF8');
+    SB.AppendLine('[System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12');
+    SB.AppendLine('$raw = [System.IO.File]::ReadAllText($CfgFile, [System.Text.Encoding]::UTF8)');
+    SB.AppendLine('$cfg = $raw | ConvertFrom-Json');
+    SB.AppendLine('$pass = [Environment]::GetEnvironmentVariable("AUTOBKP_SMTP_PASS")');
+    SB.AppendLine('if ([string]::IsNullOrEmpty($pass)) { throw "Senha SMTP ausente no ambiente." }');
+    SB.AppendLine('$user = [string]$cfg.user');
+    SB.AppendLine('$toList = @($user)');
+    SB.AppendLine('if (-not [string]::IsNullOrWhiteSpace([string]$cfg.cc)) {');
+    SB.AppendLine('  foreach ($a in ([string]$cfg.cc).Split(@(";", ","), [System.StringSplitOptions]::RemoveEmptyEntries)) {');
+    SB.AppendLine('    $t = $a.Trim()');
+    SB.AppendLine('    if ($t -ne "" -and ($toList -notcontains $t)) { $toList += $t }');
+    SB.AppendLine('  }');
+    SB.AppendLine('}');
+    SB.AppendLine('if (-not [bool]$cfg.ssl) {');
+    SB.AppendLine('  $msg = New-Object System.Net.Mail.MailMessage');
+    SB.AppendLine('  try {');
+    SB.AppendLine('    $msg.From = New-Object System.Net.Mail.MailAddress($user)');
+    SB.AppendLine('    $msg.To.Add($user)');
+    SB.AppendLine('    foreach ($rcpt in $toList) { if ($rcpt -ne $user) { $msg.CC.Add($rcpt) } }');
+    SB.AppendLine('    $msg.Subject = [string]$cfg.subject');
+    SB.AppendLine('    $msg.SubjectEncoding = [System.Text.Encoding]::UTF8');
+    SB.AppendLine('    $msg.Body = [string]$cfg.body');
+    SB.AppendLine('    $msg.BodyEncoding = [System.Text.Encoding]::UTF8');
+    SB.AppendLine('    $msg.IsBodyHtml = $false');
+    SB.AppendLine('    if ($cfg.attachments) {');
+    SB.AppendLine('      foreach ($f in $cfg.attachments) {');
+    SB.AppendLine('        if ($f -and [System.IO.File]::Exists([string]$f)) {');
+    SB.AppendLine('          $msg.Attachments.Add((New-Object System.Net.Mail.Attachment([string]$f)))');
+    SB.AppendLine('        }');
+    SB.AppendLine('      }');
+    SB.AppendLine('    }');
+    SB.AppendLine('    $smtp = New-Object System.Net.Mail.SmtpClient([string]$cfg.host, [int]$cfg.port)');
+    SB.AppendLine('    $smtp.Timeout = 45000');
+    SB.AppendLine('    $smtp.EnableSsl = [bool]$cfg.tls');
+    SB.AppendLine('    $smtp.UseDefaultCredentials = $false');
+    SB.AppendLine('    $smtp.Credentials = New-Object System.Net.NetworkCredential($user, $pass)');
+    SB.AppendLine('    $smtp.Send($msg)');
+    SB.AppendLine('    $smtp.Dispose()');
+    SB.AppendLine('  } finally { $msg.Dispose() }');
+    SB.AppendLine('} else {');
+    SB.AppendLine('  function Read-SmtpResp($r) {');
+    SB.AppendLine('    $last = ""');
+    SB.AppendLine('    while ($true) {');
+    SB.AppendLine('      $line = $r.ReadLine()');
+    SB.AppendLine('      if ($null -eq $line) { throw "Conexao encerrada pelo servidor SMTP." }');
+    SB.AppendLine('      $last = $line');
+    SB.AppendLine('      if ($line.Length -lt 4 -or $line[3] -ne "-") { break }');
+    SB.AppendLine('    }');
+    SB.AppendLine('    return $last');
+    SB.AppendLine('  }');
+    SB.AppendLine('  function Assert-Code($resp, [string[]]$ok) {');
+    SB.AppendLine('    $code = if ($resp.Length -ge 3) { $resp.Substring(0, 3) } else { "" }');
+    SB.AppendLine('    if ($ok -notcontains $code) { throw "Resposta SMTP inesperada: $resp" }');
+    SB.AppendLine('  }');
+    SB.AppendLine('  function Enc-Hdr([string]$s) {');
+    SB.AppendLine('    $b = [System.Text.Encoding]::UTF8.GetBytes($s)');
+    SB.AppendLine('    return "=?UTF-8?B?" + [Convert]::ToBase64String($b) + "?="');
+    SB.AppendLine('  }');
+    SB.AppendLine('  $tcp = New-Object System.Net.Sockets.TcpClient');
+    SB.AppendLine('  $tcp.ReceiveTimeout = 45000');
+    SB.AppendLine('  $tcp.SendTimeout = 45000');
+    SB.AppendLine('  $tcp.Connect([string]$cfg.host, [int]$cfg.port)');
+    SB.AppendLine('  $ssl = New-Object System.Net.Security.SslStream($tcp.GetStream(), $false)');
+    SB.AppendLine('  try {');
+    SB.AppendLine('    $ssl.AuthenticateAsClient([string]$cfg.host, $null, [System.Security.Authentication.SslProtocols]::Tls12, $false)');
+    SB.AppendLine('    $enc = New-Object System.Text.UTF8Encoding($false)');
+    SB.AppendLine('    $reader = New-Object System.IO.StreamReader($ssl, $enc)');
+    SB.AppendLine('    $writer = New-Object System.IO.StreamWriter($ssl, $enc)');
+    SB.AppendLine('    $writer.NewLine = "`r`n"');
+    SB.AppendLine('    $writer.AutoFlush = $true');
+    SB.AppendLine('    Assert-Code (Read-SmtpResp $reader) @("220")');
+    SB.AppendLine('    $writer.WriteLine("EHLO autobackup.local")');
+    SB.AppendLine('    Assert-Code (Read-SmtpResp $reader) @("250")');
+    SB.AppendLine('    $writer.WriteLine("AUTH LOGIN")');
+    SB.AppendLine('    Assert-Code (Read-SmtpResp $reader) @("334")');
+    SB.AppendLine('    $writer.WriteLine([Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($user)))');
+    SB.AppendLine('    Assert-Code (Read-SmtpResp $reader) @("334")');
+    SB.AppendLine('    $writer.WriteLine([Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($pass)))');
+    SB.AppendLine('    Assert-Code (Read-SmtpResp $reader) @("235")');
+    SB.AppendLine('    $writer.WriteLine("MAIL FROM:<$user>")');
+    SB.AppendLine('    Assert-Code (Read-SmtpResp $reader) @("250")');
+    SB.AppendLine('    foreach ($rcpt in $toList) {');
+    SB.AppendLine('      $writer.WriteLine("RCPT TO:<$rcpt>")');
+    SB.AppendLine('      Assert-Code (Read-SmtpResp $reader) @("250", "251")');
+    SB.AppendLine('    }');
+    SB.AppendLine('    $writer.WriteLine("DATA")');
+    SB.AppendLine('    Assert-Code (Read-SmtpResp $reader) @("354")');
+    SB.AppendLine('    $boundary = "====AutoBkp_" + [Guid]::NewGuid().ToString("N")');
+    SB.AppendLine('    $writer.WriteLine("From: <$user>")');
+    SB.AppendLine('    $writer.WriteLine("To: <$user>")');
+    SB.AppendLine('    $ccOnly = @($toList | Where-Object { $_ -ne $user })');
+    SB.AppendLine('    if ($ccOnly.Count -gt 0) { $writer.WriteLine("Cc: " + ($ccOnly -join ", ")) }');
+    SB.AppendLine('    $writer.WriteLine("Date: " + [DateTime]::UtcNow.ToString("ddd, dd MMM yyyy HH:mm:ss +0000", [System.Globalization.CultureInfo]::InvariantCulture))');
+    SB.AppendLine('    $writer.WriteLine("Subject: " + (Enc-Hdr ([string]$cfg.subject)))');
+    SB.AppendLine('    $writer.WriteLine("MIME-Version: 1.0")');
+    SB.AppendLine('    $writer.WriteLine("Content-Type: multipart/mixed; boundary=`"$boundary`"")');
+    SB.AppendLine('    $writer.WriteLine("")');
+    SB.AppendLine('    $writer.WriteLine("--$boundary")');
+    SB.AppendLine('    $writer.WriteLine("Content-Type: text/plain; charset=UTF-8")');
+    SB.AppendLine('    $writer.WriteLine("Content-Transfer-Encoding: base64")');
+    SB.AppendLine('    $writer.WriteLine("")');
+    SB.AppendLine('    $bodyB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes([string]$cfg.body), [System.Base64FormattingOptions]::InsertLineBreaks)');
+    SB.AppendLine('    $writer.WriteLine($bodyB64)');
+    SB.AppendLine('    if ($cfg.attachments) {');
+    SB.AppendLine('      foreach ($f in $cfg.attachments) {');
+    SB.AppendLine('        if ($f -and [System.IO.File]::Exists([string]$f)) {');
+    SB.AppendLine('          $fn = [System.IO.Path]::GetFileName([string]$f)');
+    SB.AppendLine('          $fnHdr = Enc-Hdr $fn');
+    SB.AppendLine('          $writer.WriteLine("--$boundary")');
+    SB.AppendLine('          $writer.WriteLine("Content-Type: application/octet-stream; name=`"$fnHdr`"")');
+    SB.AppendLine('          $writer.WriteLine("Content-Transfer-Encoding: base64")');
+    SB.AppendLine('          $writer.WriteLine("Content-Disposition: attachment; filename=`"$fnHdr`"")');
+    SB.AppendLine('          $writer.WriteLine("")');
+    SB.AppendLine('          $fb = [System.IO.File]::ReadAllBytes([string]$f)');
+    SB.AppendLine('          $f64 = [Convert]::ToBase64String($fb, [System.Base64FormattingOptions]::InsertLineBreaks)');
+    SB.AppendLine('          $writer.WriteLine($f64)');
+    SB.AppendLine('        }');
+    SB.AppendLine('      }');
+    SB.AppendLine('    }');
+    SB.AppendLine('    $writer.WriteLine("--$boundary--")');
+    SB.AppendLine('    $writer.WriteLine(".")');
+    SB.AppendLine('    Assert-Code (Read-SmtpResp $reader) @("250")');
+    SB.AppendLine('    $writer.WriteLine("QUIT")');
+    SB.AppendLine('  } finally {');
+    SB.AppendLine('    $ssl.Dispose()');
+    SB.AppendLine('    $tcp.Close()');
+    SB.AppendLine('  }');
+    SB.AppendLine('}');
+    SB.AppendLine('Write-Output "SMTP_OK"');
+    Result := SB.ToString;
+  finally
+    SB.Free;
+  end;
+end;
 
-  if ACfg.RemoteSsl then
-  begin
-    ASSL := TIdSSLIOHandlerSocketOpenSSL.Create(Result);
-    ASSL.SSLOptions.Method := sslvTLSv1_2;
-    ASSL.SSLOptions.Mode := sslmClient;
-    Result.IOHandler := ASSL;
-    Result.UseTLS := utUseImplicitTLS;
-    if ACfg.RemotePort > 0 then
-      Result.Port := ACfg.RemotePort
-    else
-      Result.Port := 465;
-  end
-  else if ACfg.RemoteTls then
-  begin
-    ASSL := TIdSSLIOHandlerSocketOpenSSL.Create(Result);
-    ASSL.SSLOptions.Method := sslvTLSv1_2;
-    ASSL.SSLOptions.Mode := sslmClient;
-    Result.IOHandler := ASSL;
-    Result.UseTLS := utUseExplicitTLS;
-    if ACfg.RemotePort > 0 then
-      Result.Port := ACfg.RemotePort
-    else
-      Result.Port := 587;
-  end
-  else
-  begin
-    Result.UseTLS := utNoTLSSupport;
-    if ACfg.RemotePort > 0 then
-      Result.Port := ACfg.RemotePort
-    else
-      Result.Port := 25;
+function SendEmailNative(
+  const ACfg: TAppConfig;
+  const ASubject, ABody: string;
+  const AAttachments: TArray<string>;
+  out AError: string
+): Boolean;
+var
+  Host, User, CopyAddr, TempPs, TempJson, CmdLine, OutText, ErrText: string;
+  Port: Integer;
+  Json: TJSONObject;
+  Arr: TJSONArray;
+  Env: TArray<TPair<string, string>>;
+  RC: DWORD;
+  TimedOut: Boolean;
+  F: string;
+begin
+  Result := False;
+  AError := '';
+  TempPs := '';
+  TempJson := '';
+
+  try
+    try
+      ValidateSmtpConfig(ACfg, Host, User, CopyAddr, Port);
+
+      TempPs := TPath.Combine(TPath.GetTempPath, Format('abk_smtp_%d_%d.ps1', [GetCurrentProcessId, GetTickCount]));
+      TempJson := TPath.Combine(TPath.GetTempPath, Format('abk_smtp_%d_%d.json', [GetCurrentProcessId, GetTickCount]));
+
+      Json := TJSONObject.Create;
+      try
+        Json.AddPair('host', Host);
+        Json.AddPair('port', TJSONNumber.Create(Port));
+        Json.AddPair('ssl', TJSONBool.Create(ACfg.RemoteSsl));
+        Json.AddPair('tls', TJSONBool.Create(ACfg.RemoteTls));
+        Json.AddPair('user', User);
+        Json.AddPair('cc', CopyAddr);
+        Json.AddPair('subject', ASubject);
+        Json.AddPair('body', ABody);
+        Arr := TJSONArray.Create;
+        for F in AAttachments do
+          if (F <> '') and TFile.Exists(F) then
+            Arr.Add(F);
+        Json.AddPair('attachments', Arr);
+        TFile.WriteAllText(TempJson, Json.ToJSON, TEncoding.UTF8);
+      finally
+        Json.Free;
+      end;
+
+      TFile.WriteAllText(TempPs, BuildPowerShellSmtpScript, TEncoding.UTF8);
+
+      SetLength(Env, 1);
+      Env[0] := TPair<string, string>.Create('AUTOBKP_SMTP_PASS', ACfg.RemotePassPlain);
+
+      CmdLine := Format(
+        'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%s" -CfgFile "%s"',
+        [TempPs, TempJson]
+      );
+      RC := RunProcessBounded(CmdLine, Env, SMTP_TIMEOUT_MS, OutText, ErrText, TimedOut, False);
+      if TimedOut then
+      begin
+        AError := 'Tempo limite excedido ao conectar/enviar pelo servidor SMTP.';
+        Exit;
+      end;
+
+      if (RC <> 0) or (Pos('SMTP_OK', OutText) = 0) then
+      begin
+        AError := Trim(ErrText);
+        if AError = '' then
+          AError := Trim(OutText);
+        if AError = '' then
+          AError := Format('Falha no envio SMTP (código %d).', [RC]);
+        Exit;
+      end;
+
+      Result := True;
+    except
+      on E: Exception do
+        AError := E.Message;
+    end;
+  finally
+    try
+      if (TempPs <> '') and TFile.Exists(TempPs) then
+        TFile.Delete(TempPs);
+    except
+    end;
+    try
+      if (TempJson <> '') and TFile.Exists(TempJson) then
+        TFile.Delete(TempJson);
+    except
+    end;
   end;
 end;
 
@@ -235,17 +447,26 @@ function ProcessRemoteSend(
   out AMsg: string
 ): Boolean;
 var
-  Host, User, CopyAddr, DateLabel, SubjectText: string;
+  DateLabel, SubjectText, BodyText, SendErr: string;
   ChunkMB, I: Integer;
   AllParts, CreatedParts: TList<string>;
   MaxBytes, FileSize: Int64;
-  SMTP: TIdSMTP;
-  SSL: TIdSSLIOHandlerSocketOpenSSL;
-  MailMsg: TIdMessage;
-  FS: TFileStream;
+  Atts: TArray<string>;
 begin
   Result := False;
   AMsg := '';
+
+  if not ACfg.RemoteEnabled then
+  begin
+    AMsg := 'Envio por e-mail desativado.';
+    Exit;
+  end;
+
+  if not ACfg.RemoteAttachBackup then
+  begin
+    AMsg := 'Envio de anexo de backup por e-mail desativado (apenas alertas ativos).';
+    Exit(True);
+  end;
 
   if not TFile.Exists(AFilePath) then
   begin
@@ -258,76 +479,56 @@ begin
   CreatedParts := TList<string>.Create;
   try
     try
-      ValidateSmtpConfig(ACfg, Host, User, CopyAddr);
       SplitFileStreaming(AFilePath, ChunkMB, AllParts, CreatedParts);
 
       MaxBytes := Int64(MAX_SINGLE_ATTACHMENT_MB) * 1024 * 1024;
       for I := 0 to AllParts.Count - 1 do
       begin
-        FS := TFileStream.Create(AllParts[I], fmOpenRead or fmShareDenyNone);
-        try
-          FileSize := FS.Size;
-        finally
-          FS.Free;
-        end;
+        FileSize := GetFileSizeBytesLocal(AllParts[I]);
         if FileSize > MaxBytes then
         begin
           AMsg := Format(
-            'Arquivo/parte (%.1f MB) excede o limite seguro de %d MB para envio SMTP. Altere VOLUME (ex.: 20, 10 ou 5 MB).',
+            'Arquivo/parte (%.1f MB) excede o limite seguro de %d MB para envio SMTP. Altere Volume (ex.: 20, 10 ou 5 MB).',
             [FileSize / (1024 * 1024), MAX_SINGLE_ATTACHMENT_MB]
           );
-          LogEvent(AMsg, 'WARN');
+          LogEvent(AMsg, 'WARN', 'SMTP_LIMITE');
           Exit;
         end;
       end;
 
       DateLabel := FormatDateTime('dd/mm/yyyy hh:nn', Now);
-      LogEvent(Format('Iniciando envio SMTP para %s (Servidor: %s:%d)', [User, Host, ACfg.RemotePort]), 'INFO');
+      LogEvent(Format('Iniciando envio SMTP para %s (Servidor: %s:%d)', [ACfg.RemoteUser, ACfg.RemoteHost, ACfg.RemotePort]), 'INFO', 'SMTP_ENVIO');
 
-      SMTP := CreateConfiguredSmtp(ACfg, Host, User, SSL);
-      try
-        SMTP.Connect;
-        try
-          for I := 0 to AllParts.Count - 1 do
-          begin
-            MailMsg := TIdMessage.Create(nil);
-            try
-              MailMsg.From.Address := User;
-              MailMsg.Recipients.EMailAddresses := User;
-              if CopyAddr <> '' then
-                MailMsg.CCList.EMailAddresses := CopyAddr;
+      for I := 0 to AllParts.Count - 1 do
+      begin
+        if AllParts.Count = 1 then
+          SubjectText := Format('%s - Segurança de Dados - arquivo único, %s', [AEmpresaLabel, DateLabel])
+        else
+          SubjectText := Format('%s - Segurança de Dados - parte %d/%d, %s', [AEmpresaLabel, I + 1, AllParts.Count, DateLabel]);
 
-              if AllParts.Count = 1 then
-                SubjectText := Format('%s - Segurança de Dados - arquivo único, %s', [AEmpresaLabel, DateLabel])
-              else
-                SubjectText := Format('%s - Segurança de Dados - parte %d/%d, %s', [AEmpresaLabel, I + 1, AllParts.Count, DateLabel]);
+        BodyText :=
+          'Backup automático realizado e verificado pelo AutoBackup SyndPonto.' + sLineBreak +
+          Format('Empresa: %s%s', [AEmpresaLabel, sLineBreak]) +
+          Format('Arquivo: %s%s', [ExtractFileName(AllParts[I]), sLineBreak]) +
+          Format('Data/Hora: %s', [FormatDateTime('dd/mm/yyyy hh:nn:ss', Now)]);
 
-              MailMsg.Subject := SubjectText;
-              MailMsg.Body.Text :=
-                'Backup automático realizado pelo sistema Syndata / Automatize Backup.' + sLineBreak +
-                Format('Arquivo: %s', [ExtractFileName(AllParts[I])]);
-              TIdAttachmentFile.Create(MailMsg.MessageParts, AllParts[I]);
-              SMTP.Send(MailMsg);
-              LogEvent(Format('Parte %d/%d enviada com sucesso por E-mail.', [I + 1, AllParts.Count]), 'INFO');
-            finally
-              MailMsg.Free;
-            end;
-          end;
-        finally
-          if SMTP.Connected then
-            SMTP.Disconnect;
+        SetLength(Atts, 1);
+        Atts[0] := AllParts[I];
+        if not SendEmailNative(ACfg, SubjectText, BodyText, Atts, SendErr) then
+        begin
+          LogEvent('Erro no envio SMTP: ' + SendErr, 'ERRO', 'SMTP_ERRO');
+          AMsg := 'Erro SMTP: ' + SendErr;
+          Exit;
         end;
-      finally
-        SMTP.Free;
       end;
 
-      LogEvent('Envio SMTP concluído com sucesso.', 'SUCESSO');
-      AMsg := 'Enviado por E-mail com sucesso.';
+      LogEvent(Format('Envio SMTP concluído (%d parte(s)) para %s.', [AllParts.Count, ACfg.RemoteUser]), 'SUCESSO', 'SMTP_OK');
+      AMsg := Format('Enviado por e-mail (%s) com sucesso.', [ACfg.RemoteUser]);
       Result := True;
     except
       on E: Exception do
       begin
-        LogEvent('Erro no envio SMTP: ' + E.Message, 'ERRO');
+        LogEvent('Erro no envio SMTP: ' + E.Message, 'ERRO', 'SMTP_ERRO');
         AMsg := 'Erro SMTP: ' + E.Message;
       end;
     end;
@@ -340,41 +541,25 @@ end;
 
 function TestSmtpConnection(const ACfg: TAppConfig; out AMsg: string): Boolean;
 var
-  Host, User, CopyAddr: string;
-  SMTP: TIdSMTP;
-  SSL: TIdSSLIOHandlerSocketOpenSSL;
-  MailMsg: TIdMessage;
+  SendErr, Body: string;
+  Atts: TArray<string>;
 begin
-  Result := False;
-  AMsg := '';
-  try
-    ValidateSmtpConfig(ACfg, Host, User, CopyAddr);
-    SMTP := CreateConfiguredSmtp(ACfg, Host, User, SSL);
-    MailMsg := TIdMessage.Create(nil);
-    try
-      MailMsg.From.Address := User;
-      MailMsg.Recipients.EMailAddresses := User;
-      if CopyAddr <> '' then
-        MailMsg.CCList.EMailAddresses := CopyAddr;
-      MailMsg.Subject := '[Backup] Teste de Configuração SMTP';
-      MailMsg.Body.Text := 'Teste de configuração SMTP concluído com sucesso!';
+  SetLength(Atts, 0);
+  Body :=
+    'Teste de configuração SMTP do AutoBackup SyndPonto realizado com sucesso!' + sLineBreak + sLineBreak +
+    Format('Servidor: %s:%d%s', [Trim(ACfg.RemoteHost), ACfg.RemotePort, sLineBreak]) +
+    Format('Data/Hora: %s', [FormatDateTime('dd/mm/yyyy hh:nn:ss', Now)]);
 
-      SMTP.Connect;
-      try
-        SMTP.Send(MailMsg);
-      finally
-        if SMTP.Connected then
-          SMTP.Disconnect;
-      end;
-      AMsg := 'E-mail de teste enviado com sucesso! Verifique sua caixa de entrada.';
-      Result := True;
-    finally
-      MailMsg.Free;
-      SMTP.Free;
-    end;
-  except
-    on E: Exception do
-      AMsg := 'Erro ao testar SMTP:' + sLineBreak + E.Message;
+  Result := SendEmailNative(ACfg, '[AutoBackup] Teste de Configuração SMTP', Body, Atts, SendErr);
+  if Result then
+  begin
+    AMsg := 'E-mail de teste enviado com sucesso! Verifique sua caixa de entrada.';
+    LogEvent('Teste de envio SMTP concluído para ' + ACfg.RemoteUser, 'SUCESSO', 'SMTP_TESTE_OK');
+  end
+  else
+  begin
+    AMsg := 'Erro ao testar SMTP:' + sLineBreak + SendErr;
+    LogEvent('Falha no teste SMTP: ' + SendErr, 'ERRO', 'SMTP_TESTE_ERRO');
   end;
 end;
 
@@ -386,58 +571,94 @@ function SendAlertEmail(
   out AMsg: string
 ): Boolean;
 var
-  Host, User, CopyAddr, DateLabel: string;
-  SMTP: TIdSMTP;
-  SSL: TIdSSLIOHandlerSocketOpenSSL;
-  MailMsg: TIdMessage;
+  DateLabel, Subject, Body, SendErr: string;
+  Atts: TArray<string>;
 begin
   Result := False;
   AMsg := '';
-  LogEvent('Iniciando envio de alerta de erro por E-mail para ' + ACfg.RemoteUser, 'INFO');
-  try
-    ValidateSmtpConfig(ACfg, Host, User, CopyAddr);
-    DateLabel := FormatDateTime('dd/mm/yyyy hh:nn', Now);
-    SMTP := CreateConfiguredSmtp(ACfg, Host, User, SSL);
-    MailMsg := TIdMessage.Create(nil);
-    try
-      MailMsg.From.Address := User;
-      MailMsg.Recipients.EMailAddresses := User;
-      if CopyAddr <> '' then
-        MailMsg.CCList.EMailAddresses := CopyAddr;
-      MailMsg.Subject := Format('%s - Segurança de Dados - parte 1/1 Log, %s', [AEmpresaLabel, DateLabel]);
-      MailMsg.Body.Text :=
-        'Atenção: a rotina automática de backup encontrou uma falha.' + sLineBreak + sLineBreak +
-        'Entre em contato com o suporte técnico para verificação.' + sLineBreak +
-        'Consulte o arquivo Historico\Synd_Backup_*.log no servidor.';
+  DateLabel := FormatDateTime('dd/mm/yyyy hh:nn', Now);
+  Subject := Format('%s - Segurança de Dados - parte 1/1 Log, %s', [AEmpresaLabel, DateLabel]);
+  Body :=
+    'Atenção: a rotina automática de backup encontrou uma falha.' + sLineBreak + sLineBreak +
+    'Entre em contato com o suporte técnico da empresa para verificação.' + sLineBreak +
+    Format('Detalhe: %s%s%s', [AErrorMsg, sLineBreak, sLineBreak]) +
+    'Consulte os registros individuais na pasta historico_autobkp do servidor.';
 
-      if (ALogFilePath <> '') and TFile.Exists(ALogFilePath) then
-      begin
-        try
-          TIdAttachmentFile.Create(MailMsg.MessageParts, ALogFilePath);
-        except
-        end;
-      end;
+  if (ALogFilePath <> '') and TFile.Exists(ALogFilePath) and (GetFileSizeBytesLocal(ALogFilePath) <= MAX_ALERT_ATTACHMENT_BYTES) then
+  begin
+    SetLength(Atts, 1);
+    Atts[0] := ALogFilePath;
+  end
+  else
+    SetLength(Atts, 0);
 
-      SMTP.Connect;
-      try
-        SMTP.Send(MailMsg);
-      finally
-        if SMTP.Connected then
-          SMTP.Disconnect;
-      end;
-      LogEvent('E-mail de alerta enviado com sucesso.', 'SUCESSO');
-      AMsg := 'Alerta enviado.';
-      Result := True;
-    finally
-      MailMsg.Free;
-      SMTP.Free;
-    end;
-  except
-    on E: Exception do
-    begin
-      LogEvent('Erro ao enviar alerta por e-mail: ' + E.Message, 'ERRO');
-      AMsg := E.Message;
-    end;
+  Result := SendEmailNative(ACfg, Subject, Body, Atts, SendErr);
+  if Result then
+  begin
+    AMsg := 'Alerta enviado por e-mail.';
+    LogEvent('E-mail de alerta enviado para ' + ACfg.RemoteUser, 'SUCESSO', 'SMTP_ALERTA_OK');
+  end
+  else
+  begin
+    AMsg := SendErr;
+    LogEvent('Erro ao enviar alerta por e-mail: ' + SendErr, 'ERRO', 'SMTP_ALERTA_ERRO');
+  end;
+end;
+
+function SendCorruptionAlertEmail(
+  const ACfg: TAppConfig;
+  const AEmpresaLabel: string;
+  const ADetailMsg: string;
+  const ALogFilePath: string;
+  out AMsg: string
+): Boolean;
+var
+  DateLabel, Subject, Body, SupportLine, SendErr: string;
+  Atts: TArray<string>;
+begin
+  Result := False;
+  AMsg := '';
+  DateLabel := FormatDateTime('dd/mm/yyyy hh:nn', Now);
+  SupportLine := Trim(ACfg.SupportContact);
+  if SupportLine <> '' then
+    SupportLine := 'Contato do suporte: ' + SupportLine + sLineBreak
+  else
+    SupportLine := 'Por favor, entre em contato imediatamente com o suporte técnico da empresa.' + sLineBreak;
+
+  Subject := Format('[ALERTA CRÍTICO] Backup Corrompido — %s (%s)', [AEmpresaLabel, DateLabel]);
+  Body :=
+    'ATENÇÃO! ALERTA DE INTEGRIDADE DO BACKUP (SYNDPONTO)' + sLineBreak +
+    '============================================================' + sLineBreak + sLineBreak +
+    'Durante a verificação automática de integridade, o backup gerado foi' + sLineBreak +
+    'identificado como CORROMPIDO ou INVÁLIDO.' + sLineBreak + sLineBreak +
+    'RECOMENDAÇÃO IMPORTANTE:' + sLineBreak +
+    'Entre em contato com o suporte técnico da empresa o quanto antes' + sLineBreak +
+    'para verificar a saúde do banco de dados e regularizar o backup.' + sLineBreak +
+    SupportLine + sLineBreak +
+    Format('Empresa / Identificação : %s%s', [AEmpresaLabel, sLineBreak]) +
+    Format('Data / Hora             : %s%s', [FormatDateTime('dd/mm/yyyy hh:nn:ss', Now), sLineBreak]) +
+    Format('Pasta de Logs           : %s%s%s', [GetLogsDir, sLineBreak, sLineBreak]) +
+    'Diagnóstico técnico:' + sLineBreak +
+    ADetailMsg;
+
+  if (ALogFilePath <> '') and TFile.Exists(ALogFilePath) and (GetFileSizeBytesLocal(ALogFilePath) <= MAX_ALERT_ATTACHMENT_BYTES) then
+  begin
+    SetLength(Atts, 1);
+    Atts[0] := ALogFilePath;
+  end
+  else
+    SetLength(Atts, 0);
+
+  Result := SendEmailNative(ACfg, Subject, Body, Atts, SendErr);
+  if Result then
+  begin
+    AMsg := 'Alerta de backup corrompido enviado para ' + ACfg.RemoteUser;
+    LogEvent(AMsg, 'WARN', 'ALERTA_CORRUPCAO_OK');
+  end
+  else
+  begin
+    AMsg := 'Falha ao enviar alerta de corrupção: ' + SendErr;
+    LogEvent(AMsg, 'ERRO', 'ALERTA_CORRUPCAO_ERRO');
   end;
 end;
 
