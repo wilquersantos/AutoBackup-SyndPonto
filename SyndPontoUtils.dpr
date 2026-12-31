@@ -18,13 +18,11 @@ uses
   uDbMaintenance in 'uDbMaintenance.pas',
   uGarbageCollector in 'uGarbageCollector.pas',
   uVolumeHelper in 'uVolumeHelper.pas',
-  uDropbox in 'uDropbox.pas',
   uRemoteSender in 'uRemoteSender.pas',
   uBackupEngine in 'uBackupEngine.pas',
   uTaskScheduler in 'uTaskScheduler.pas',
   uBackgroundJob in 'uBackgroundJob.pas',
   uWindowsService in 'uWindowsService.pas',
-  uUpdater in 'uUpdater.pas',
   uLoginForm in 'uLoginForm.pas',
   uMainForm in 'uMainForm.pas';
 

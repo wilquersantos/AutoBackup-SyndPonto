@@ -1,10 +1,12 @@
 ﻿unit uLogger;
 
 {
-  Sistema de logs individuais por movimentação na pasta historico_autobkp:
-  - Cria automaticamente <Raiz>\historico_autobkp\.
-  - Cada movimentação gera seu próprio arquivo .log com data/hora, milissegundos,
-    sequencial e tipo do evento (não concentra tudo em um único arquivo).
+  Sistema de logs individuais por movimentação na pasta HistoricoAutoBKP\LOG:
+  - Cria automaticamente <Raiz>\HistoricoAutoBKP\LOG\.
+  - Nada é gravado na pasta Historico\.
+  - Arquivos .INI permanecem em <Raiz>\HistoricoAutoBKP\.
+  - Cada movimentação gera seu próprio arquivo .log no formato DD-MM-AAAA - HH-MM-SS
+    (dentro do arquivo: DD/MM/AAAA - HH:MM:SS).
   - Thread-safe (TCriticalSection).
   - Sanitização automática de senhas, tokens e credenciais.
 }
@@ -13,6 +15,7 @@ interface
 
 uses
   Winapi.Windows,
+  Winapi.WinSock,
   System.SysUtils,
   System.Classes,
   System.IOUtils,
@@ -20,7 +23,8 @@ uses
   System.RegularExpressions;
 
 const
-  LOGS_FOLDER_NAME = 'historico_autobkp';
+  LOGS_FOLDER_NAME = 'HistoricoAutoBKP';
+  LOGS_SUBFOLDER_NAME = 'LOG';
 
 function GetAppDir: string;
 function GetSystemRootDir: string;
@@ -35,6 +39,52 @@ var
   GLogLock: TCriticalSection;
   GLogSeq: Integer = 0;
   GLastLogPath: string = '';
+  GCachedLocalIp: string = '';
+
+function GetLocalIpAddress: string;
+var
+  WSAData: TWSAData;
+  HostBuf: array[0..255] of AnsiChar;
+  HostEnt: PHostEnt;
+  Addr: PInAddr;
+begin
+  if GCachedLocalIp <> '' then
+    Exit(GCachedLocalIp);
+
+  Result := '127.0.0.1';
+  try
+    if WSAStartup($0202, WSAData) = 0 then
+    try
+      if gethostname(HostBuf, SizeOf(HostBuf)) = 0 then
+      begin
+        HostEnt := gethostbyname(HostBuf);
+        if (HostEnt <> nil) and (HostEnt^.h_addr_list <> nil) and (HostEnt^.h_addr_list^ <> nil) then
+        begin
+          Addr := PInAddr(HostEnt^.h_addr_list^);
+          Result := string(AnsiString(inet_ntoa(Addr^)));
+        end;
+      end;
+    finally
+      WSACleanup;
+    end;
+  except
+    Result := '127.0.0.1';
+  end;
+  GCachedLocalIp := Result;
+end;
+
+function FormatLevelLabel(const ALevel: string): string;
+var
+  U: string;
+begin
+  U := UpperCase(Trim(ALevel));
+  if U = 'SUCESSO' then Result := 'Sucesso'
+  else if U = 'WARN' then Result := 'Aviso'
+  else if U = 'ERRO' then Result := 'Erro'
+  else if U = 'INFO' then Result := 'Info'
+  else if U <> '' then Result := Copy(U, 1, 1) + LowerCase(Copy(U, 2, MaxInt))
+  else Result := 'Info';
+end;
 
 function GetAppDir: string;
 begin
@@ -47,7 +97,7 @@ var
 begin
   AppDir := GetAppDir;
   Leaf := LowerCase(ExtractFileName(AppDir));
-  if (Leaf = 'autobkp') or (Leaf = 'bkp') then
+  if (Leaf = 'autobkp') or (Leaf = 'bkp') or (Leaf = 'historicoautobkp') then
     Result := ExtractFileDir(AppDir)
   else
     Result := AppDir;
@@ -55,7 +105,7 @@ end;
 
 function GetLogsDir: string;
 begin
-  Result := TPath.Combine(GetSystemRootDir, LOGS_FOLDER_NAME);
+  Result := TPath.Combine(TPath.Combine(GetSystemRootDir, LOGS_FOLDER_NAME), LOGS_SUBFOLDER_NAME);
 end;
 
 function GetLogFilePath: string;
@@ -175,7 +225,8 @@ var
   Suffix: Integer;
 begin
   Inc(GLogSeq);
-  Stamp := FormatDateTime('yyyy-mm-dd_hh-nn-ss-zzz', Now);
+  // Windows não permite '/' ou ':' em nomes de arquivo; usa '-' no mesmo padrão DD-MM-AAAA - HH-MM-SS
+  Stamp := FormatDateTime('dd-mm-yyyy" - "hh-nn-ss', Now);
   Result := TPath.Combine(ALogsDir, Format('%s_%.3d_%s.log', [Stamp, GLogSeq, ATag]));
   Suffix := 1;
   while TFile.Exists(Result) do
@@ -187,7 +238,8 @@ end;
 
 procedure LogEvent(const AMsg: string; const ALevel: string; const AAction: string);
 var
-  LogsDir, LogPath, Tag, SafeMsg, Content: string;
+  LogsDir, LogPath, Tag, SafeMsg, CleanMsg, Content: string;
+  NowDt: TDateTime;
   Bytes: TBytes;
   FS: TFileStream;
 begin
@@ -198,25 +250,26 @@ begin
       if not TDirectory.Exists(LogsDir) then
         TDirectory.CreateDirectory(LogsDir);
 
+      NowDt := Now;
       Tag := InferActionTag(AMsg, ALevel, AAction);
       LogPath := BuildUniqueLogFilePath(LogsDir, Tag);
       SafeMsg := SanitizeLogMessage(AMsg);
+      CleanMsg := Trim(SafeMsg.Replace(#13#10, ' | ').Replace(#10, ' | ').Replace(#13, ' | '));
 
       Content :=
-        '============================================================' + sLineBreak +
-        'REGISTRO DE MOVIMENTACAO - AUTOBACKUP SYNDPONTO' + sLineBreak +
-        '============================================================' + sLineBreak +
-        Format('DATA/HORA : %s%s', [FormatDateTime('dd/mm/yyyy hh:nn:ss.zzz', Now), sLineBreak]) +
-        Format('EVENTO    : %s%s', [Tag, sLineBreak]) +
-        Format('NIVEL     : %s%s', [UpperCase(Trim(ALevel)), sLineBreak]) +
-        Format('MODO      : %s%s', [GetExecModeLabel, sLineBreak]) +
-        Format('PID       : %d%s', [GetCurrentProcessId, sLineBreak]) +
-        Format('USUARIO   : %s%s', [GetEnvironmentVariable('USERNAME'), sLineBreak]) +
-        Format('MAQUINA   : %s%s', [GetEnvironmentVariable('COMPUTERNAME'), sLineBreak]) +
-        '------------------------------------------------------------' + sLineBreak +
-        'MENSAGEM:' + sLineBreak +
-        SafeMsg + sLineBreak +
-        '============================================================' + sLineBreak;
+        Format('AutoBackup: SyndPonto - %s%s', [FormatDateTime('dd/mm/yyyy', NowDt), sLineBreak]) +
+        StringOfChar('=', 80) + sLineBreak +
+        Format('%s |IP: %s |PID: %d |Usuário: %s |Modo: %s |Evento: %s >>> [%s] %s%s', [
+          FormatDateTime('hh:nn:ss.zzz', NowDt),
+          GetLocalIpAddress,
+          GetCurrentProcessId,
+          GetEnvironmentVariable('USERNAME'),
+          GetExecModeLabel,
+          Tag,
+          FormatLevelLabel(ALevel),
+          CleanMsg,
+          sLineBreak
+        ]);
 
       Bytes := TEncoding.UTF8.GetBytes(Content);
       FS := TFileStream.Create(LogPath, fmCreate or fmShareDenyWrite);

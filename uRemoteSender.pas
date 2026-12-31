@@ -554,7 +554,7 @@ begin
     ACreatedTemp := True;
     LogEvent(
       Format(
-        'Anexo de e-mail sanitizado: %d arquivo(s) binário(s) (.dll/.exe/script) omitido(s) apenas no envio SMTP; backup completo mantido localmente e no Dropbox.',
+        'Anexo de e-mail sanitizado: %d arquivo(s) binário(s) (.dll/.exe/script) omitido(s) apenas no envio SMTP; backup completo mantido localmente.',
         [AFilteredCount]
       ),
       'INFO',
@@ -658,7 +658,7 @@ begin
           Format('Data/Hora: %s', [FormatDateTime('dd/mm/yyyy hh:nn:ss', Now)]);
         if FilteredCount > 0 then
           BodyText := BodyText + sLineBreak + sLineBreak +
-            Format('Observação: %d arquivo(s) executável/DLL foram omitidos apenas deste anexo para evitar bloqueio do servidor de e-mail. O backup completo está salvo localmente e no Dropbox.', [FilteredCount]);
+            Format('Observação: %d arquivo(s) executável/DLL foram omitidos apenas deste anexo para evitar bloqueio do servidor de e-mail. O backup completo está salvo localmente.', [FilteredCount]);
 
         SetLength(Atts, 1);
         Atts[0] := AllParts[I];
@@ -733,12 +733,14 @@ begin
   Result := False;
   AMsg := '';
   DateLabel := FormatDateTime('dd/mm/yyyy hh:nn', Now);
-  Subject := Format('%s - Segurança de Dados - parte 1/1 Log, %s', [AEmpresaLabel, DateLabel]);
+  Subject := Format('Aviso do AutoBackup — %s (%s)', [AEmpresaLabel, DateLabel]);
   Body :=
-    'Atenção: a rotina automática de backup encontrou uma falha.' + sLineBreak + sLineBreak +
-    'Entre em contato com o suporte técnico da empresa para verificação.' + sLineBreak +
-    Format('Detalhe: %s%s%s', [AErrorMsg, sLineBreak, sLineBreak]) +
-    'Consulte os registros individuais na pasta historico_autobkp do servidor.';
+    'Olá!' + sLineBreak + sLineBreak +
+    'Durante a rotina automática de backup do sistema SyndPonto, não foi possível ' +
+    'concluir a cópia de segurança programada.' + sLineBreak + sLineBreak +
+    'Fique tranquilo(a): os dados em uso no sistema não foram alterados.' + sLineBreak +
+    'Por favor, entre em contato com o suporte técnico da empresa para uma rápida verificação.' + sLineBreak + sLineBreak +
+    'O registro técnico para o suporte segue em anexo e também está salvo na pasta HistoricoAutoBKP\LOG.';
 
   if (ALogFilePath <> '') and TFile.Exists(ALogFilePath) and (GetFileSizeBytesLocal(ALogFilePath) <= MAX_ALERT_ATTACHMENT_BYTES) then
   begin
@@ -779,23 +781,21 @@ begin
   if SupportLine <> '' then
     SupportLine := 'Contato do suporte: ' + SupportLine + sLineBreak
   else
-    SupportLine := 'Por favor, entre em contato imediatamente com o suporte técnico da empresa.' + sLineBreak;
+    SupportLine := '';
 
-  Subject := Format('[ALERTA CRÍTICO] Backup Corrompido — %s (%s)', [AEmpresaLabel, DateLabel]);
+  Subject := Format('Aviso do AutoBackup — Verificação necessária (%s — %s)', [AEmpresaLabel, DateLabel]);
   Body :=
-    'ATENÇÃO! ALERTA DE INTEGRIDADE DO BACKUP (SYNDPONTO)' + sLineBreak +
-    '============================================================' + sLineBreak + sLineBreak +
-    'Durante a verificação automática de integridade, o backup gerado foi' + sLineBreak +
-    'identificado como CORROMPIDO ou INVÁLIDO.' + sLineBreak + sLineBreak +
-    'RECOMENDAÇÃO IMPORTANTE:' + sLineBreak +
-    'Entre em contato com o suporte técnico da empresa o quanto antes' + sLineBreak +
-    'para verificar a saúde do banco de dados e regularizar o backup.' + sLineBreak +
+    'Olá!' + sLineBreak + sLineBreak +
+    'Durante a conferência automática do backup do sistema SyndPonto, identificamos ' +
+    'uma instabilidade que impediu a confirmação desta cópia de segurança.' + sLineBreak + sLineBreak +
+    'Fique tranquilo(a): os dados em uso no sistema não foram alterados.' + sLineBreak + sLineBreak +
+    'Para manter suas informações sempre protegidas, recomendamos entrar em contato ' +
+    'com o suporte técnico da empresa para uma rápida verificação.' + sLineBreak +
     SupportLine + sLineBreak +
     Format('Empresa / Identificação : %s%s', [AEmpresaLabel, sLineBreak]) +
-    Format('Data / Hora             : %s%s', [FormatDateTime('dd/mm/yyyy hh:nn:ss', Now), sLineBreak]) +
-    Format('Pasta de Logs           : %s%s%s', [GetLogsDir, sLineBreak, sLineBreak]) +
-    'Diagnóstico técnico:' + sLineBreak +
-    ADetailMsg;
+    Format('Data / Hora             : %s%s%s', [FormatDateTime('dd/mm/yyyy" - "hh:nn:ss', Now), sLineBreak, sLineBreak]) +
+    'Obs.: O registro técnico para análise do suporte segue em anexo e também está ' +
+    'disponível na pasta HistoricoAutoBKP\LOG no computador.';
 
   if (ALogFilePath <> '') and TFile.Exists(ALogFilePath) and (GetFileSizeBytesLocal(ALogFilePath) <= MAX_ALERT_ATTACHMENT_BYTES) then
   begin
@@ -808,13 +808,13 @@ begin
   Result := SendEmailNative(ACfg, Subject, Body, Atts, SendErr);
   if Result then
   begin
-    AMsg := 'Alerta de backup corrompido enviado para ' + ACfg.RemoteUser;
-    LogEvent(AMsg, 'WARN', 'ALERTA_CORRUPCAO_OK');
+    AMsg := 'Aviso enviado para o e-mail configurado (' + ACfg.RemoteUser + ').';
+    LogEvent('Aviso amigável de verificação enviado para ' + ACfg.RemoteUser, 'INFO', 'ALERTA_VERIFICACAO_OK');
   end
   else
   begin
-    AMsg := 'Falha ao enviar alerta de corrupção: ' + SendErr;
-    LogEvent(AMsg, 'ERRO', 'ALERTA_CORRUPCAO_ERRO');
+    AMsg := 'Não foi possível enviar o aviso por e-mail no momento.';
+    LogEvent('Falha ao enviar aviso de verificação por e-mail: ' + SendErr, 'ERRO', 'ALERTA_VERIFICACAO_ERRO');
   end;
 end;
 

@@ -28,10 +28,15 @@ function RunProcessBounded(
   out AStdoutTail: string;
   out AStderrTail: string;
   out ATimedOut: Boolean;
-  AUseOemEncoding: Boolean = False
+  AUseOemEncoding: Boolean = False;
+  const AWorkDir: string = ''
 ): DWORD;
 
-function BuildFirebirdEnv(const ADbUser, ADbPass: string): TArray<TPair<string, string>>;
+function BuildFirebirdEnv(
+  const ADbUser, ADbPass: string;
+  const AFbTempDir: string = '';
+  const AFbLockDir: string = ''
+): TArray<TPair<string, string>>;
 
 implementation
 
@@ -166,11 +171,77 @@ begin
   end;
 end;
 
-function BuildFirebirdEnv(const ADbUser, ADbPass: string): TArray<TPair<string, string>>;
+function BuildFirebirdEnv(
+  const ADbUser, ADbPass: string;
+  const AFbTempDir: string;
+  const AFbLockDir: string
+): TArray<TPair<string, string>>;
+var
+  Count: Integer;
 begin
-  SetLength(Result, 2);
+  Count := 2;
+  if Trim(AFbTempDir) <> '' then
+    Inc(Count);
+  if Trim(AFbLockDir) <> '' then
+    Inc(Count);
+
+  SetLength(Result, Count);
   Result[0] := TPair<string, string>.Create('ISC_USER', ADbUser);
   Result[1] := TPair<string, string>.Create('ISC_PASSWORD', ADbPass);
+  Count := 2;
+  if Trim(AFbTempDir) <> '' then
+  begin
+    Result[Count] := TPair<string, string>.Create('FIREBIRD_TMP', ExcludeTrailingPathDelimiter(Trim(AFbTempDir)));
+    Inc(Count);
+  end;
+  if Trim(AFbLockDir) <> '' then
+    Result[Count] := TPair<string, string>.Create('FIREBIRD_LOCK', ExcludeTrailingPathDelimiter(Trim(AFbLockDir)));
+end;
+
+procedure KillProcessTree(APid: DWORD);
+var
+  CmdCopy: string;
+  SI: TStartupInfoW;
+  PI: TProcessInformation;
+begin
+  if APid = 0 then
+    Exit;
+  try
+    FillChar(SI, SizeOf(SI), 0);
+    SI.cb := SizeOf(SI);
+    SI.dwFlags := STARTF_USESHOWWINDOW;
+    SI.wShowWindow := SW_HIDE;
+    FillChar(PI, SizeOf(PI), 0);
+    CmdCopy := Format('taskkill.exe /F /T /PID %d', [APid]);
+    UniqueString(CmdCopy);
+    if CreateProcessW(nil, PChar(CmdCopy), nil, nil, False, CREATE_NO_WINDOW, nil, nil, SI, PI) then
+    begin
+      WaitForSingleObject(PI.hProcess, 5000);
+      CloseHandle(PI.hThread);
+      CloseHandle(PI.hProcess);
+    end;
+  except
+  end;
+end;
+
+function CreateInheritableNulInput(out AHandle: THandle): Boolean;
+var
+  SA: TSecurityAttributes;
+begin
+  FillChar(SA, SizeOf(SA), 0);
+  SA.nLength := SizeOf(SA);
+  SA.bInheritHandle := True;
+  SA.lpSecurityDescriptor := nil;
+  AHandle := CreateFileW(
+    'NUL',
+    GENERIC_READ,
+    FILE_SHARE_READ or FILE_SHARE_WRITE,
+    @SA,
+    OPEN_EXISTING,
+    0,
+    0
+  );
+  Result := (AHandle <> INVALID_HANDLE_VALUE);
 end;
 
 function RunProcessBounded(
@@ -180,15 +251,17 @@ function RunProcessBounded(
   out AStdoutTail: string;
   out AStderrTail: string;
   out ATimedOut: Boolean;
-  AUseOemEncoding: Boolean
+  AUseOemEncoding: Boolean;
+  const AWorkDir: string
 ): DWORD;
 var
   OutFile, ErrFile, CmdCopy, EnvBlock: string;
-  OutHandle, ErrHandle: THandle;
+  OutHandle, ErrHandle, InHandle: THandle;
   SI: TStartupInfoW;
   PI: TProcessInformation;
   WaitRes, CreationFlags: DWORD;
   EnvPtr: Pointer;
+  WorkDirPtr: PWideChar;
 begin
   Result := High(DWORD);
   AStdoutTail := '';
@@ -198,6 +271,7 @@ begin
   ErrFile := '';
   OutHandle := INVALID_HANDLE_VALUE;
   ErrHandle := INVALID_HANDLE_VALUE;
+  InHandle := INVALID_HANDLE_VALUE;
 
   try
     if not CreateTempOutputFile(OutFile, OutHandle) then
@@ -210,6 +284,9 @@ begin
       AStderrTail := 'Falha ao criar arquivo temporário para stderr.';
       Exit;
     end;
+    // Redireciona stdin para NUL para evitar que gbak/gfix/isql travem esperando entrada em console oculto
+    if not CreateInheritableNulInput(InHandle) then
+      InHandle := GetStdHandle(STD_INPUT_HANDLE);
 
     FillChar(SI, SizeOf(SI), 0);
     SI.cb := SizeOf(SI);
@@ -217,7 +294,7 @@ begin
     SI.wShowWindow := SW_HIDE;
     SI.hStdOutput := OutHandle;
     SI.hStdError := ErrHandle;
-    SI.hStdInput := GetStdHandle(STD_INPUT_HANDLE);
+    SI.hStdInput := InHandle;
 
     FillChar(PI, SizeOf(PI), 0);
 
@@ -233,6 +310,10 @@ begin
       CreationFlags := CreationFlags or CREATE_UNICODE_ENVIRONMENT;
     end;
 
+    WorkDirPtr := nil;
+    if (Trim(AWorkDir) <> '') and TDirectory.Exists(Trim(AWorkDir)) then
+      WorkDirPtr := PWideChar(Trim(AWorkDir));
+
     if not CreateProcessW(
       nil,
       PChar(CmdCopy),
@@ -241,7 +322,7 @@ begin
       True,
       CreationFlags,
       EnvPtr,
-      nil,
+      WorkDirPtr,
       SI,
       PI
     ) then
@@ -255,14 +336,20 @@ begin
     OutHandle := INVALID_HANDLE_VALUE;
     CloseHandle(ErrHandle);
     ErrHandle := INVALID_HANDLE_VALUE;
+    if (InHandle <> INVALID_HANDLE_VALUE) and (InHandle <> GetStdHandle(STD_INPUT_HANDLE)) then
+    begin
+      CloseHandle(InHandle);
+      InHandle := INVALID_HANDLE_VALUE;
+    end;
 
     try
       WaitRes := WaitForSingleObject(PI.hProcess, ATimeoutMs);
       if WaitRes = WAIT_TIMEOUT then
       begin
         ATimedOut := True;
+        KillProcessTree(PI.dwProcessId);
         TerminateProcess(PI.hProcess, 1);
-        WaitForSingleObject(PI.hProcess, 10000);
+        WaitForSingleObject(PI.hProcess, 5000);
         Result := High(DWORD);
       end
       else
@@ -281,6 +368,8 @@ begin
       CloseHandle(OutHandle);
     if ErrHandle <> INVALID_HANDLE_VALUE then
       CloseHandle(ErrHandle);
+    if (InHandle <> INVALID_HANDLE_VALUE) and (InHandle <> GetStdHandle(STD_INPUT_HANDLE)) then
+      CloseHandle(InHandle);
     if (OutFile <> '') and TFile.Exists(OutFile) then
       TFile.Delete(OutFile);
     if (ErrFile <> '') and TFile.Exists(ErrFile) then

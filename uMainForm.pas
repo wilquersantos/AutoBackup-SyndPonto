@@ -29,7 +29,7 @@ uses
   uBackupEngine;
 
 const
-  APP_VERSION = '1.0.5';
+  APP_VERSION = '1.0.6';
   APP_AUTHOR  = 'Wilquer Santos';
 
   // Paleta moderna (formato BGR Delphi: $00BBGGRR)
@@ -125,11 +125,7 @@ type
   private
     FCfg: TAppConfig;
     FBusy: Boolean;
-    FUpdateCheckedOnce: Boolean;
     FActivePageIdx: Integer;
-
-    // Cabeçalho
-    FBtnCheckUpdate: TUiButton;
 
     // Navegação (3 abas: Backup, Restauração e E-mail SMTP)
     FTabButtons: array[0..2] of TUiButton;
@@ -152,8 +148,6 @@ type
     FCmbVolume: TComboBox;
     FEdtInitDelay: TEdit;
     FEdtRetention: TEdit;
-    FEdtGbakPath: TEdit;
-    FBtnBrowseGbak: TUiButton;
     FDayChecks: array[0..6] of TCheckBox;
     FTimeChecks: array[0..23] of TCheckBox;
     FLblLastBackup: TLabel;
@@ -203,19 +197,16 @@ type
     procedure UpdateLastBackupLabel;
     procedure UpdateFoldersSummaryLabel;
     procedure CheckServiceStatus;
-    procedure StartUpdateCheck(ASilent: Boolean);
 
     procedure OnTabClick(Sender: TObject);
     procedure OnFormKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
     procedure OnFormShow(Sender: TObject);
-    procedure OnCheckUpdateClick(Sender: TObject);
     procedure OnRefreshClick(Sender: TObject);
     procedure OnOpenLogsClick(Sender: TObject);
     procedure OnDestExit(Sender: TObject);
     procedure OnBrowseDest(Sender: TObject);
     procedure OnAddExtraFolder(Sender: TObject);
     procedure OnRemoveExtraFolder(Sender: TObject);
-    procedure OnBrowseGbak(Sender: TObject);
     procedure OnBrowseRestoreSrc(Sender: TObject);
     procedure OnValidateRestoreSrc(Sender: TObject);
     procedure OnStartService(Sender: TObject);
@@ -245,7 +236,6 @@ uses
   uRemoteSender,
   uServiceManager,
   uWindowsService,
-  uUpdater,
   uLoginForm;
 
 type
@@ -257,9 +247,17 @@ type
   private
     FDialog: TForm;
     FTargetFile: string;
+    FDetailsPanel: TPanel;
+    FFooterPanel: TPanel;
+    FBtnToggleDetails: TUiButton;
+    FExpanded: Boolean;
+    FCollapsedHeight: Integer;
+    FExpandedHeight: Integer;
+    FCollapsedFooterTop: Integer;
+    FExpandedFooterTop: Integer;
     procedure OnOkClick(Sender: TObject);
-    procedure OnCancelClick(Sender: TObject);
     procedure OnOpenFolderClick(Sender: TObject);
+    procedure OnToggleDetailsClick(Sender: TObject);
     procedure OnDlgKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
   public
     class procedure Show(
@@ -267,12 +265,13 @@ type
       AKind: TStyledDialogKind;
       const ATitle, ASubtitle, ABody: string
     );
-    class function ConfirmUpdate(
-      AOwner: TComponent;
-      const ACurrentVer, ALatestVer, ANotes: string
-    ): Boolean;
     class procedure ShowRestoreDetails(
       AOwner: TComponent;
+      const AReport: TRestoreReport
+    );
+    class procedure ShowValidationDetails(
+      AOwner: TComponent;
+      const ATitle, ASubtitle, ASummary: string;
       const AReport: TRestoreReport
     );
   end;
@@ -612,18 +611,31 @@ begin
     FDialog.ModalResult := mrOk;
 end;
 
-procedure TStyledDialogHelper.OnCancelClick(Sender: TObject);
-begin
-  if FDialog <> nil then
-    FDialog.ModalResult := mrCancel;
-end;
-
 procedure TStyledDialogHelper.OnOpenFolderClick(Sender: TObject);
 begin
   if (FTargetFile <> '') and TFile.Exists(FTargetFile) then
     ShellExecuteW(0, 'open', 'explorer.exe', PWideChar('/select,"' + FTargetFile + '"'), nil, SW_SHOWNORMAL)
   else if (FTargetFile <> '') and TDirectory.Exists(ExtractFileDir(FTargetFile)) then
     ShellExecuteW(0, 'open', PWideChar(ExtractFileDir(FTargetFile)), nil, nil, SW_SHOWNORMAL);
+end;
+
+procedure TStyledDialogHelper.OnToggleDetailsClick(Sender: TObject);
+begin
+  FExpanded := not FExpanded;
+  if FExpanded then
+  begin
+    FDetailsPanel.Visible := True;
+    FFooterPanel.Top := FExpandedFooterTop;
+    FDialog.ClientHeight := FExpandedHeight;
+    FBtnToggleDetails.Caption := '− Ocultar detalhes';
+  end
+  else
+  begin
+    FDetailsPanel.Visible := False;
+    FFooterPanel.Top := FCollapsedFooterTop;
+    FDialog.ClientHeight := FCollapsedHeight;
+    FBtnToggleDetails.Caption := '+ Detalhes';
+  end;
 end;
 
 procedure TStyledDialogHelper.OnDlgKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
@@ -918,198 +930,6 @@ begin
   end;
 end;
 
-class function TStyledDialogHelper.ConfirmUpdate(
-  AOwner: TComponent;
-  const ACurrentVer, ALatestVer, ANotes: string
-): Boolean;
-const
-  DLG_W = 540;
-  BODY_L = 22;
-  BODY_W = DLG_W - 44;
-  CLR_GREEN_BG = $00ECF7EE;
-  CLR_GREEN_BD = $00CBE6CE;
-var
-  Helper: TStyledDialogHelper;
-  Dlg: TForm;
-  Hdr, AccentLine, BadgeBg, Footer, TopLine, InfoIconBg: TPanel;
-  BadgeCircle: TShape;
-  BadgeGlyph, LblArrow, LblNotes, LblInfo, LblSec: TLabel;
-  VerCurCard, VerNewCard, NotesCard, InfoCard: TCardPanel;
-  MemoNotes: TMemo;
-  BtnLater, BtnUpdate: TUiButton;
-  Y, NotesH: Integer;
-  NotesClean: string;
-begin
-  Result := False;
-  Helper := TStyledDialogHelper.Create;
-  Dlg := TForm.CreateNew(AOwner);
-  try
-    Helper.FDialog := Dlg;
-    Dlg.Caption := 'Atualização Disponível — AutoBackup';
-    Dlg.BorderStyle := bsDialog;
-    Dlg.Position := poScreenCenter;
-    Dlg.ClientWidth := DLG_W;
-    Dlg.Color := CLR_BG;
-    Dlg.Font.Name := 'Segoe UI';
-    Dlg.Font.Size := 9;
-    Dlg.KeyPreview := True;
-    Dlg.OnKeyDown := Helper.OnDlgKeyDown;
-    if not Application.Icon.Empty then
-      Dlg.Icon.Assign(Application.Icon);
-
-    // Cabeçalho azul-marinho com faixa de destaque
-    Hdr := TPanel.Create(Dlg);
-    Hdr.Parent := Dlg;
-    Hdr.Left := 0; Hdr.Top := 0; Hdr.Width := DLG_W; Hdr.Height := 78;
-    Hdr.BevelOuter := bvNone;
-    Hdr.ParentBackground := False;
-    Hdr.Color := CLR_BRAND_DARK;
-
-    AccentLine := TPanel.Create(Hdr);
-    AccentLine.Parent := Hdr;
-    AccentLine.Left := 0; AccentLine.Top := 75; AccentLine.Width := DLG_W; AccentLine.Height := 3;
-    AccentLine.BevelOuter := bvNone;
-    AccentLine.ParentBackground := False;
-    AccentLine.Color := CLR_BRAND;
-
-    BadgeBg := TPanel.Create(Hdr);
-    BadgeBg.Parent := Hdr;
-    BadgeBg.Left := 22; BadgeBg.Top := 17; BadgeBg.Width := 42; BadgeBg.Height := 42;
-    BadgeBg.BevelOuter := bvNone;
-    BadgeBg.ParentBackground := False;
-    BadgeBg.Color := CLR_BRAND_DARK;
-
-    BadgeCircle := TShape.Create(BadgeBg);
-    BadgeCircle.Parent := BadgeBg;
-    BadgeCircle.Shape := stCircle;
-    BadgeCircle.Left := 0; BadgeCircle.Top := 0; BadgeCircle.Width := 42; BadgeCircle.Height := 42;
-    BadgeCircle.Brush.Color := clWhite;
-    BadgeCircle.Pen.Color := clWhite;
-
-    BadgeGlyph := MakeLabel(BadgeBg, 0, 0, 42, 42, '↑', 17, True, CLR_BRAND);
-    BadgeGlyph.Alignment := taCenter;
-    BadgeGlyph.Transparent := True;
-
-    MakeLabel(Hdr, 78, 15, DLG_W - 100, 26, 'Atualização Disponível', 14, True, clWhite).Transparent := True;
-    MakeLabel(Hdr, 78, 41, DLG_W - 100, 18, 'AutoBackup SyndPonto  •  Download seguro e verificado', 9, False, $00E3D7CB).Transparent := True;
-
-    Y := 96;
-
-    // Dois cards lado a lado: Versão Atual  →  Nova Versão
-    VerCurCard := TCardPanel.CreateCard(Dlg, Dlg, BODY_L, Y, 214, 66, False);
-    MakeLabel(VerCurCard, 16, 10, 182, 16, 'VERSÃO ATUAL', 7, True, CLR_MUTED).Transparent := True;
-    MakeLabel(VerCurCard, 16, 28, 182, 26, 'v' + ACurrentVer, 14, True, CLR_MUTED).Transparent := True;
-
-    LblArrow := MakeLabel(Dlg, BODY_L + 214, Y + 18, BODY_W - 428, 30, '→', 16, True, CLR_BRAND);
-    LblArrow.Alignment := taCenter;
-    LblArrow.Transparent := True;
-
-    VerNewCard := TCardPanel.CreateCard(Dlg, Dlg, BODY_L + BODY_W - 214, Y, 214, 66, True);
-    VerNewCard.Color := CLR_GREEN_BG;
-    VerNewCard.AccentColor := CLR_GREEN;
-    MakeLabel(VerNewCard, 20, 10, 178, 16, 'NOVA VERSÃO', 7, True, CLR_GREEN).Transparent := True;
-    MakeLabel(VerNewCard, 20, 28, 178, 26, 'v' + ALatestVer, 14, True, CLR_GREEN).Transparent := True;
-
-    Inc(Y, 80);
-
-    // Card de novidades
-    NotesClean := Trim(ANotes);
-    if NotesClean <> '' then
-    begin
-      if Length(NotesClean) > 200 then
-      begin
-        NotesCard := TCardPanel.CreateCard(Dlg, Dlg, BODY_L, Y, BODY_W, 130, False);
-        MakeLabel(NotesCard, 18, 10, BODY_W - 36, 16, 'O QUE MUDOU', 7, True, CLR_MUTED).Transparent := True;
-        MemoNotes := TMemo.Create(NotesCard);
-        MemoNotes.Parent := NotesCard;
-        MemoNotes.Left := 16; MemoNotes.Top := 30; MemoNotes.Width := BODY_W - 32; MemoNotes.Height := 88;
-        MemoNotes.BorderStyle := bsNone;
-        MemoNotes.ReadOnly := True;
-        MemoNotes.ScrollBars := ssVertical;
-        MemoNotes.Color := clWhite;
-        MemoNotes.Font.Name := 'Segoe UI';
-        MemoNotes.Font.Size := 9;
-        MemoNotes.Font.Color := CLR_TEXT;
-        MemoNotes.Text := NotesClean;
-        Inc(Y, 144);
-      end
-      else
-      begin
-        if Length(NotesClean) > 85 then
-          NotesH := 86
-        else
-          NotesH := 64;
-        NotesCard := TCardPanel.CreateCard(Dlg, Dlg, BODY_L, Y, BODY_W, NotesH, False);
-        MakeLabel(NotesCard, 18, 10, BODY_W - 36, 16, 'O QUE MUDOU', 7, True, CLR_MUTED).Transparent := True;
-        LblNotes := MakeLabel(NotesCard, 18, 30, BODY_W - 36, NotesH - 40, NotesClean, 9, False, CLR_TEXT);
-        LblNotes.WordWrap := True;
-        LblNotes.Transparent := True;
-        Inc(Y, NotesH + 14);
-      end;
-    end;
-
-    // Aviso suave em azul claro
-    InfoCard := TCardPanel.CreateCard(Dlg, Dlg, BODY_L, Y, BODY_W, 48, True);
-    InfoCard.Color := CLR_BRAND_SOFT;
-    InfoCard.AccentColor := CLR_BRAND;
-
-    InfoIconBg := TPanel.Create(InfoCard);
-    InfoIconBg.Parent := InfoCard;
-    InfoIconBg.Left := 14; InfoIconBg.Top := 13; InfoIconBg.Width := 22; InfoIconBg.Height := 22;
-    InfoIconBg.BevelOuter := bvNone;
-    InfoIconBg.ParentBackground := False;
-    InfoIconBg.Color := CLR_BRAND;
-    MakeLabel(InfoIconBg, 0, 0, 22, 22, 'i', 9, True, clWhite).Alignment := taCenter;
-
-    LblInfo := MakeLabel(
-      InfoCard, 44, 6, BODY_W - 58, 36,
-      'O aplicativo será fechado rapidamente e o serviço de backup será reiniciado automaticamente após a troca do executável.',
-      8, False, CLR_BRAND_DARK
-    );
-    LblInfo.WordWrap := True;
-    LblInfo.Transparent := True;
-    Inc(Y, 62);
-
-    // Rodapé
-    Footer := TPanel.Create(Dlg);
-    Footer.Parent := Dlg;
-    Footer.Left := 0; Footer.Top := Y; Footer.Width := DLG_W; Footer.Height := 62;
-    Footer.BevelOuter := bvNone;
-    Footer.ParentBackground := False;
-    Footer.Color := clWhite;
-
-    TopLine := TPanel.Create(Footer);
-    TopLine.Parent := Footer;
-    TopLine.Left := 0; TopLine.Top := 0; TopLine.Width := DLG_W; TopLine.Height := 1;
-    TopLine.BevelOuter := bvNone;
-    TopLine.ParentBackground := False;
-    TopLine.Color := CLR_BORDER;
-
-    LblSec := MakeLabel(Footer, 22, 21, 200, 20, '✓ Verificação SHA-256 ativa', 8, True, CLR_GREEN);
-    LblSec.Transparent := True;
-
-    BtnLater := TUiButton.CreateStyled(
-      Dlg, Footer, DLG_W - 294, 14, 126, 34,
-      'Agora não',
-      CLR_NEUTRAL_BG, CLR_NEUTRAL_HOV, CLR_TEXT, CLR_BORDER
-    );
-    BtnLater.OnClick := Helper.OnCancelClick;
-
-    BtnUpdate := TUiButton.CreateStyled(
-      Dlg, Footer, DLG_W - 156, 14, 134, 34,
-      'Atualizar Agora',
-      CLR_GREEN, CLR_GREEN_HOVER, clWhite, clNone
-    );
-    BtnUpdate.OnClick := Helper.OnOkClick;
-
-    Dlg.ClientHeight := Y + 62;
-    Result := (Dlg.ShowModal = mrOk);
-  finally
-    Dlg.Free;
-    Helper.Free;
-  end;
-end;
-
 function FormatBytesHuman(ABytes: Int64): string;
 begin
   if ABytes >= Int64(1024) * 1024 * 1024 then
@@ -1310,6 +1130,215 @@ begin
   end;
 end;
 
+class procedure TStyledDialogHelper.ShowValidationDetails(
+  AOwner: TComponent;
+  const ATitle, ASubtitle, ASummary: string;
+  const AReport: TRestoreReport
+);
+const
+  DLG_W = 660;
+  BODY_L = 20;
+  BODY_W = DLG_W - 40;
+  CLR_GREEN_BG = $00ECF7EE;
+  DETAILS_H = 290;
+var
+  Helper: TStyledDialogHelper;
+  Dlg: TForm;
+  Hdr, BadgeBg, DetailsPnl, Footer, TopLine: TPanel;
+  BadgeCircle: TShape;
+  BadgeGlyph, LblSummary, LblFolders: TLabel;
+  SummaryCard, FoldersCard: TCardPanel;
+  Lv: TListView;
+  Col: TListColumn;
+  LI: TListItem;
+  Folders: TStringList;
+  FoldersText: string;
+  BtnToggle, BtnOk: TUiButton;
+  I, SummaryH, YAfterSummary: Integer;
+begin
+  Helper := TStyledDialogHelper.Create;
+  Dlg := TForm.CreateNew(AOwner);
+  Folders := TStringList.Create;
+  try
+    Folders.Sorted := True;
+    Folders.Duplicates := dupIgnore;
+    Folders.CaseSensitive := False;
+    for I := 0 to High(AReport.Items) do
+      if Trim(AReport.Items[I].FolderGroup) <> '' then
+        Folders.Add(AReport.Items[I].FolderGroup);
+
+    FoldersText := '';
+    for I := 0 to Folders.Count - 1 do
+    begin
+      if FoldersText <> '' then
+        FoldersText := FoldersText + ', ';
+      FoldersText := FoldersText + Folders[I];
+    end;
+    if FoldersText = '' then
+      FoldersText := 'Nenhuma pasta';
+
+    Helper.FDialog := Dlg;
+    Helper.FExpanded := False;
+
+    Dlg.Caption := ATitle;
+    Dlg.BorderStyle := bsDialog;
+    Dlg.Position := poScreenCenter;
+    Dlg.ClientWidth := DLG_W;
+    Dlg.Color := CLR_BG;
+    Dlg.Font.Name := 'Segoe UI';
+    Dlg.Font.Size := 9;
+    Dlg.KeyPreview := True;
+    Dlg.OnKeyDown := Helper.OnDlgKeyDown;
+    if not Application.Icon.Empty then
+      Dlg.Icon.Assign(Application.Icon);
+
+    Hdr := TPanel.Create(Dlg);
+    Hdr.Parent := Dlg;
+    Hdr.Left := 0; Hdr.Top := 0; Hdr.Width := DLG_W; Hdr.Height := 70;
+    Hdr.BevelOuter := bvNone;
+    Hdr.ParentBackground := False;
+    Hdr.Color := CLR_GREEN;
+
+    BadgeBg := TPanel.Create(Hdr);
+    BadgeBg.Parent := Hdr;
+    BadgeBg.Left := 20; BadgeBg.Top := 15; BadgeBg.Width := 40; BadgeBg.Height := 40;
+    BadgeBg.BevelOuter := bvNone;
+    BadgeBg.ParentBackground := False;
+    BadgeBg.Color := CLR_GREEN;
+
+    BadgeCircle := TShape.Create(BadgeBg);
+    BadgeCircle.Parent := BadgeBg;
+    BadgeCircle.Shape := stCircle;
+    BadgeCircle.Left := 0; BadgeCircle.Top := 0; BadgeCircle.Width := 40; BadgeCircle.Height := 40;
+    BadgeCircle.Brush.Color := clWhite;
+    BadgeCircle.Pen.Color := clWhite;
+
+    BadgeGlyph := MakeLabel(BadgeBg, 0, 0, 40, 40, '✓', 15, True, CLR_GREEN);
+    BadgeGlyph.Alignment := taCenter;
+    BadgeGlyph.Transparent := True;
+
+    MakeLabel(Hdr, 74, 13, DLG_W - 94, 24, ATitle, 13, True, clWhite).Transparent := True;
+    MakeLabel(Hdr, 74, 37, DLG_W - 94, 18, ASubtitle, 9, False, $00F2FAF2).Transparent := True;
+
+    // Resumo compacto sempre visível
+    SummaryH := 78;
+    SummaryCard := TCardPanel.CreateCard(Dlg, Dlg, BODY_L, 86, BODY_W, SummaryH, True);
+    SummaryCard.Color := CLR_GREEN_BG;
+    SummaryCard.AccentColor := CLR_GREEN;
+    LblSummary := MakeLabel(SummaryCard, 16, 10, BODY_W - 32, SummaryH - 20, ASummary, 9, False, CLR_TEXT);
+    LblSummary.WordWrap := True;
+    LblSummary.Transparent := True;
+
+    YAfterSummary := 86 + SummaryH + 14;
+
+    // Painel expansível (+ Detalhes) — começa oculto
+    DetailsPnl := TPanel.Create(Dlg);
+    DetailsPnl.Parent := Dlg;
+    DetailsPnl.Left := 0;
+    DetailsPnl.Top := YAfterSummary;
+    DetailsPnl.Width := DLG_W;
+    DetailsPnl.Height := DETAILS_H;
+    DetailsPnl.BevelOuter := bvNone;
+    DetailsPnl.ParentBackground := False;
+    DetailsPnl.Color := CLR_BG;
+    DetailsPnl.Visible := False;
+    Helper.FDetailsPanel := DetailsPnl;
+
+    FoldersCard := TCardPanel.CreateCard(Dlg, DetailsPnl, BODY_L, 0, BODY_W, 48, False);
+    MakeLabel(
+      FoldersCard, 14, 6, BODY_W - 28, 16,
+      Format('PASTAS VALIDADAS (%d)  •  %d BANCO(S)  •  %d ARQUIVO(S)  •  %s', [
+        Folders.Count, AReport.RestoredDbs, AReport.RestoredFiles, FormatBytesHuman(AReport.TotalBytes)
+      ]),
+      7, True, CLR_MUTED
+    ).Transparent := True;
+    LblFolders := MakeLabel(FoldersCard, 14, 22, BODY_W - 28, 20, FoldersText, 9, True, CLR_BRAND);
+    LblFolders.Transparent := True;
+
+    MakeLabel(DetailsPnl, BODY_L, 56, BODY_W, 18, 'CONTEÚDO DO ARQUIVO VALIDADO:', 8, True, CLR_MUTED);
+
+    Lv := TListView.Create(DetailsPnl);
+    Lv.Parent := DetailsPnl;
+    Lv.Left := BODY_L;
+    Lv.Top := 76;
+    Lv.Width := BODY_W;
+    Lv.Height := DETAILS_H - 86;
+    Lv.ViewStyle := vsReport;
+    Lv.ReadOnly := True;
+    Lv.RowSelect := True;
+    Lv.GridLines := True;
+    Lv.Font.Name := 'Segoe UI';
+    Lv.Font.Size := 8;
+
+    Col := Lv.Columns.Add; Col.Caption := 'Pasta'; Col.Width := 128;
+    Col := Lv.Columns.Add; Col.Caption := 'Arquivo / Conteúdo'; Col.Width := 284;
+    Col := Lv.Columns.Add; Col.Caption := 'Status / Tipo'; Col.Width := 124;
+    Col := Lv.Columns.Add; Col.Caption := 'Tamanho'; Col.Width := 78; Col.Alignment := taRightJustify;
+
+    Lv.Items.BeginUpdate;
+    try
+      for I := 0 to High(AReport.Items) do
+      begin
+        LI := Lv.Items.Add;
+        LI.Caption := AReport.Items[I].FolderGroup;
+        LI.SubItems.Add(AReport.Items[I].RelPath);
+        if AReport.Items[I].IsDatabase then
+          LI.SubItems.Add('Banco verificado ✓')
+        else
+          LI.SubItems.Add('Arquivo íntegro');
+        LI.SubItems.Add(FormatBytesHuman(AReport.Items[I].SizeBytes));
+      end;
+    finally
+      Lv.Items.EndUpdate;
+    end;
+
+    Helper.FCollapsedFooterTop := YAfterSummary;
+    Helper.FCollapsedHeight := YAfterSummary + 58;
+    Helper.FExpandedFooterTop := YAfterSummary + DETAILS_H;
+    Helper.FExpandedHeight := YAfterSummary + DETAILS_H + 58;
+
+    Footer := TPanel.Create(Dlg);
+    Footer.Parent := Dlg;
+    Footer.Left := 0;
+    Footer.Top := Helper.FCollapsedFooterTop;
+    Footer.Width := DLG_W;
+    Footer.Height := 58;
+    Footer.BevelOuter := bvNone;
+    Footer.ParentBackground := False;
+    Footer.Color := clWhite;
+    Helper.FFooterPanel := Footer;
+
+    TopLine := TPanel.Create(Footer);
+    TopLine.Parent := Footer;
+    TopLine.Left := 0; TopLine.Top := 0; TopLine.Width := DLG_W; TopLine.Height := 1;
+    TopLine.BevelOuter := bvNone;
+    TopLine.ParentBackground := False;
+    TopLine.Color := CLR_BORDER;
+
+    BtnToggle := TUiButton.CreateStyled(
+      Dlg, Footer, 20, 12, 152, 34,
+      '+ Detalhes',
+      CLR_NEUTRAL_BG, CLR_NEUTRAL_HOV, CLR_BRAND, CLR_BORDER
+    );
+    BtnToggle.OnClick := Helper.OnToggleDetailsClick;
+    Helper.FBtnToggleDetails := BtnToggle;
+
+    BtnOk := TUiButton.CreateStyled(
+      Dlg, Footer, DLG_W - 140, 12, 120, 34,
+      'OK',
+      CLR_GREEN, CLR_GREEN_HOVER, clWhite, clNone
+    );
+    BtnOk.OnClick := Helper.OnOkClick;
+
+    Dlg.ClientHeight := Helper.FCollapsedHeight;
+    Dlg.ShowModal;
+  finally
+    Folders.Free;
+    Dlg.Free;
+    Helper.Free;
+  end;
+end;
+
 function PromptCredentials(AOwner: TComponent; out AUser, APass: string): Boolean;
 var
   Dlg: TForm;
@@ -1381,7 +1410,6 @@ var
 begin
   inherited CreateNew(AOwner);
   FBusy := False;
-  FUpdateCheckedOnce := False;
   FActivePageIdx := 0;
 
   FCfg := LoadAppConfig(Migrated);
@@ -1421,12 +1449,6 @@ begin
   ShowWindow(Handle, SW_SHOWNORMAL);
   BringToFront;
   SetForegroundWindow(Handle);
-
-  if not FUpdateCheckedOnce then
-  begin
-    FUpdateCheckedOnce := True;
-    StartUpdateCheck(True);
-  end;
 end;
 
 constructor TMainForm.CreateMain;
@@ -1523,14 +1545,6 @@ begin
 
   LblSub := MakeLabel(Hdr, 64, 34, 520, 18, 'Backup e Restauração Automática  •  SyndPonto', 9, False, $00E3D7CB);
   LblSub.Transparent := True;
-
-  FBtnCheckUpdate := TUiButton.CreateStyled(
-    Self, Hdr, ClientWidth - 294, 18, 132, 26,
-    'Verificar atualização',
-    $007D4B1D, CLR_BRAND, clWhite, $00A5703C
-  );
-  FBtnCheckUpdate.Font.Size := 8;
-  FBtnCheckUpdate.OnClick := OnCheckUpdateClick;
 
   LblBadge := MakeLabel(Hdr, ClientWidth - 154, 20, 134, 22, 'v' + APP_VERSION + '  •  32 bits', 8, True, $00F3E8DC);
   LblBadge.Alignment := taCenter;
@@ -1655,8 +1669,8 @@ begin
   FBtnRemoveService := TUiButton.CreateStyled(Self, FCardBkpSvc, 670, 20, 94, 32, 'Remover', CLR_NEUTRAL_BG, $00EFEFFD, CLR_RED, CLR_BORDER);
   FBtnRemoveService.OnClick := OnRemoveService;
 
-  // 2. Card de configurações de pasta/gbak (sem seleção Interna/Externa)
-  CardCfg := TCardPanel.CreateCard(Self, Pg, 20, 96, ClientWidth - 40, 134, False);
+  // 2. Card de configurações de backup (gbak.exe detectado automaticamente conforme arquitetura do Windows)
+  CardCfg := TCardPanel.CreateCard(Self, Pg, 20, 96, ClientWidth - 40, 108, False);
   MakeLabel(CardCfg, 16, 12, 128, 20, 'Pastas do Backup:', 9, True, CLR_TEXT);
   FLblFoldersInfo := MakeLabel(CardCfg, 148, 12, 540, 20, GetBackupFoldersSummary(GetDefaultSystemDir), 8, False, CLR_BRAND);
   FLblFoldersInfo.ShowHint := True;
@@ -1701,30 +1715,22 @@ begin
   FEdtRetention.Parent := CardCfg;
   FEdtRetention.Left := 664; FEdtRetention.Top := 71; FEdtRetention.Width := 100; FEdtRetention.Height := 25;
 
-  MakeLabel(CardCfg, 16, 104, 128, 22, 'Caminho gbak.exe:', 9, True, CLR_TEXT);
-  FEdtGbakPath := TEdit.Create(CardCfg);
-  FEdtGbakPath.Parent := CardCfg;
-  FEdtGbakPath.Left := 148; FEdtGbakPath.Top := 102; FEdtGbakPath.Width := 512; FEdtGbakPath.Height := 25;
-
-  FBtnBrowseGbak := TUiButton.CreateStyled(Self, CardCfg, 670, 100, 94, 28, 'Procurar...', CLR_NEUTRAL_BG, CLR_NEUTRAL_HOV, CLR_TEXT, CLR_BORDER);
-  FBtnBrowseGbak.OnClick := OnBrowseGbak;
-
   // 3. Dias da semana
-  CardDays := TCardPanel.CreateCard(Self, Pg, 20, 240, 204, 174, False);
-  MakeLabel(CardDays, 16, 10, 172, 18, 'DIAS DA SEMANA', 8, True, CLR_MUTED);
+  CardDays := TCardPanel.CreateCard(Self, Pg, 20, 214, 204, 190, False);
+  MakeLabel(CardDays, 16, 12, 172, 18, 'DIAS DA SEMANA', 8, True, CLR_MUTED);
   for I := 0 to 6 do
   begin
     FDayChecks[I] := TCheckBox.Create(CardDays);
     FDayChecks[I].Parent := CardDays;
     FDayChecks[I].Left := 18;
-    FDayChecks[I].Top := 30 + (I * 20);
+    FDayChecks[I].Top := 34 + (I * 22);
     FDayChecks[I].Width := 160;
     FDayChecks[I].Caption := DAY_NAMES[I];
   end;
 
   // 4. Horários
-  CardTimes := TCardPanel.CreateCard(Self, Pg, 236, 240, ClientWidth - 256, 174, False);
-  MakeLabel(CardTimes, 16, 10, 240, 18, 'HORÁRIOS DE EXECUÇÃO', 8, True, CLR_MUTED);
+  CardTimes := TCardPanel.CreateCard(Self, Pg, 236, 214, ClientWidth - 256, 190, False);
+  MakeLabel(CardTimes, 16, 12, 240, 18, 'HORÁRIOS DE EXECUÇÃO', 8, True, CLR_MUTED);
   for I := 0 to 23 do
   begin
     Col := I div 6;
@@ -1732,18 +1738,18 @@ begin
     FTimeChecks[I] := TCheckBox.Create(CardTimes);
     FTimeChecks[I].Parent := CardTimes;
     FTimeChecks[I].Left := 24 + (Col * 134);
-    FTimeChecks[I].Top := 32 + (Row * 23);
+    FTimeChecks[I].Top := 36 + (Row * 25);
     FTimeChecks[I].Width := 96;
     FTimeChecks[I].Caption := Format('%.2d:00', [I]);
   end;
 
   // 5. Barra inferior de ações
-  CardActions := TCardPanel.CreateCard(Self, Pg, 20, 424, ClientWidth - 40, 48, False);
+  CardActions := TCardPanel.CreateCard(Self, Pg, 20, 416, ClientWidth - 40, 48, False);
   FBtnRefresh := TUiButton.CreateStyled(Self, CardActions, 14, 8, 130, 32, 'Atualizar (F5)', CLR_NEUTRAL_BG, CLR_NEUTRAL_HOV, CLR_TEXT, CLR_BORDER);
   FBtnRefresh.OnClick := OnRefreshClick;
 
   FBtnOpenLogs := TUiButton.CreateStyled(Self, CardActions, 152, 8, 92, 32, 'Logs', CLR_NEUTRAL_BG, CLR_NEUTRAL_HOV, CLR_BRAND, CLR_BORDER);
-  FBtnOpenLogs.Hint := 'Abrir pasta historico_autobkp';
+  FBtnOpenLogs.Hint := 'Abrir pasta HistoricoAutoBKP\LOG';
   FBtnOpenLogs.ShowHint := True;
   FBtnOpenLogs.OnClick := OnOpenLogsClick;
 
@@ -1930,7 +1936,8 @@ begin
   FEdtDestPath.Text := FCfg.DestPath;
   FCmbVolume.ItemIndex := VolumeCodeToIndex(FCfg.VolumeOption);
   FEdtInitDelay.Text := IntToStr(FCfg.IniciarBackupSeg);
-  FEdtGbakPath.Text := FCfg.GbakPath;
+  if (FCfg.GbakPath = '') or (not TFile.Exists(FCfg.GbakPath)) then
+    FCfg.GbakPath := DetectDefaultGbakPath(GetDefaultSystemDir);
   FEdtRetention.Text := IntToStr(FCfg.RetentionDays);
 
   for I := 0 to 6 do
@@ -1974,7 +1981,8 @@ begin
     InitSec := 60;
   ACfg.IniciarBackupSeg := InitSec;
 
-  ACfg.GbakPath := Trim(FEdtGbakPath.Text);
+  if (ACfg.GbakPath = '') or (not TFile.Exists(ACfg.GbakPath)) then
+    ACfg.GbakPath := DetectDefaultGbakPath(GetDefaultSystemDir);
   if not TryStrToInt(Trim(FEdtRetention.Text), Ret) or (Ret < 0) then
     Ret := 5;
   ACfg.RetentionDays := Ret;
@@ -2115,7 +2123,7 @@ begin
   TStyledDialogHelper.Show(
     Self, sdkSuccess, 'Configuração Salva!',
     'Dados de e-mail (SMTP) salvos com segurança.',
-    'A senha foi armazenada criptografada (Windows DPAPI) em BKP\BKPAGENDA.INI.'
+    'A senha foi armazenada criptografada (Windows DPAPI) em HistoricoAutoBKP\BKPAGENDA.INI.'
   );
 end;
 
@@ -2170,119 +2178,6 @@ begin
   ).Start;
 end;
 
-procedure TMainForm.OnCheckUpdateClick(Sender: TObject);
-begin
-  StartUpdateCheck(False);
-end;
-
-procedure TMainForm.StartUpdateCheck(ASilent: Boolean);
-var
-  SvcName: string;
-begin
-  if FBusy then
-    Exit;
-
-  SvcName := Trim(FEdtServiceName.Text);
-  if SvcName = '' then
-    SvcName := LoadBackupServiceName;
-
-  if not ASilent then
-  begin
-    FBtnCheckUpdate.Enabled := False;
-    UpdateStatus('Verificando atualizações no Dropbox...', CLR_BRAND);
-  end;
-
-  TThread.CreateAnonymousThread(
-    procedure
-    var
-      Ok: Boolean;
-      Info: TUpdateInfo;
-      Err: string;
-    begin
-      Ok := CheckForUpdate(APP_VERSION, Info, Err);
-      TThread.Queue(nil,
-        procedure
-        var
-          PromptMsg: string;
-        begin
-          if not ASilent then
-            FBtnCheckUpdate.Enabled := True;
-
-          if not Ok then
-          begin
-            if not ASilent then
-            begin
-              CheckServiceStatus;
-              TStyledDialogHelper.Show(Self, sdkWarning, 'Atualização', 'Não foi possível verificar agora.', Err);
-            end;
-            Exit;
-          end;
-
-          if not Info.Available then
-          begin
-            if not ASilent then
-            begin
-              CheckServiceStatus;
-              TStyledDialogHelper.Show(
-                Self, sdkSuccess, 'Tudo Atualizado!',
-                'Você já está usando a versão mais recente.',
-                'Versão instalada: v' + APP_VERSION
-              );
-            end;
-            Exit;
-          end;
-
-          if not TStyledDialogHelper.ConfirmUpdate(Self, APP_VERSION, Info.LatestVersion, Info.Notes) then
-          begin
-            if not ASilent then
-              CheckServiceStatus;
-            Exit;
-          end;
-
-          FBusy := True;
-          FBtnCheckUpdate.Enabled := False;
-          UpdateStatus('Baixando atualização v' + Info.LatestVersion + '...', CLR_BRAND);
-
-          TThread.CreateAnonymousThread(
-            procedure
-            var
-              DlOk, ApplyOk: Boolean;
-              LocalExe, DlErr: string;
-            begin
-              DlOk := DownloadAndVerifyUpdate(Info, LocalExe, DlErr);
-              ApplyOk := False;
-              if DlOk then
-                ApplyOk := LaunchSelfUpdateScript(LocalExe, SvcName, True, DlErr);
-
-              TThread.Queue(nil,
-                procedure
-                begin
-                  if DlOk and ApplyOk then
-                  begin
-                    UpdateStatus('Aplicando atualização v' + Info.LatestVersion + '...', CLR_GREEN);
-                    Close;
-                  end
-                  else
-                  begin
-                    FBusy := False;
-                    FBtnCheckUpdate.Enabled := True;
-                    CheckServiceStatus;
-                    TStyledDialogHelper.Show(
-                      Self, sdkError, 'Falha na Atualização',
-                      'Não foi possível aplicar a atualização.',
-                      DlErr
-                    );
-                  end;
-                end
-              );
-            end
-          ).Start;
-        end
-      );
-    end
-  ).Start;
-end;
-
 procedure TMainForm.OnDestExit(Sender: TObject);
 begin
   FEdtDestPath.Text := NormalizeDestPath(FEdtDestPath.Text);
@@ -2305,10 +2200,17 @@ begin
     Exit;
   end;
 
-  GbakPath := Trim(FEdtGbakPath.Text);
-  if (GbakPath = '') or not SameText(ExtractFileName(GbakPath), 'gbak.exe') or not TFile.Exists(GbakPath) then
+  GbakPath := DetectDefaultGbakPath(GetDefaultSystemDir);
+  if (FCfg.GbakPath <> '') and TFile.Exists(FCfg.GbakPath) then
+    GbakPath := FCfg.GbakPath;
+  FCfg.GbakPath := GbakPath;
+  if (GbakPath = '') or not TFile.Exists(GbakPath) then
   begin
-    MessageDlg('O caminho informado deve apontar para um arquivo válido chamado "gbak.exe".', mtWarning, [mbOK], 0);
+    MessageDlg(
+      'Utilitário de backup não encontrado automaticamente em:' + sLineBreak +
+      TPath.Combine(GetDefaultSystemDir, 'firebird'),
+      mtWarning, [mbOK], 0
+    );
     Exit;
   end;
 
@@ -2372,8 +2274,6 @@ begin
   FCmbVolume.Enabled := AEnabled;
   FEdtInitDelay.Enabled := AEnabled;
   FEdtRetention.Enabled := AEnabled;
-  FEdtGbakPath.Enabled := AEnabled;
-  FBtnBrowseGbak.Enabled := AEnabled;
   for I := 0 to 6 do
     FDayChecks[I].Enabled := AEnabled;
   for I := 0 to 23 do
@@ -2574,21 +2474,6 @@ begin
   end;
 end;
 
-procedure TMainForm.OnBrowseGbak(Sender: TObject);
-var
-  Dlg: TOpenDialog;
-begin
-  Dlg := TOpenDialog.Create(Self);
-  try
-    Dlg.Title := 'Selecione o gbak.exe';
-    Dlg.Filter := 'Executável (*.exe)|*.exe|Todos os Arquivos (*.*)|*.*';
-    if Dlg.Execute then
-      FEdtGbakPath.Text := Dlg.FileName;
-  finally
-    Dlg.Free;
-  end;
-end;
-
 procedure TMainForm.OnBrowseRestoreSrc(Sender: TObject);
 var
   Dlg: TOpenDialog;
@@ -2618,7 +2503,9 @@ begin
   if not EnsureDbCredentials(DbUser, DbPass) then
     Exit;
 
-  GbakPath := Trim(FEdtGbakPath.Text);
+  GbakPath := FCfg.GbakPath;
+  if (GbakPath = '') or (not TFile.Exists(GbakPath)) then
+    GbakPath := DetectDefaultGbakPath(GetDefaultSystemDir);
   FBusy := True;
   FBtnValidateRestore.Enabled := False;
   FBtnRunRestore.Enabled := False;
@@ -2629,8 +2516,9 @@ begin
     var
       Ok: Boolean;
       Msg: string;
+      Report: TRestoreReport;
     begin
-      Ok := ValidateBackupArchive(SrcPath, GbakPath, DbUser, DbPass, Msg);
+      Ok := ValidateBackupArchiveEx(SrcPath, GbakPath, DbUser, DbPass, Report, Msg);
       TThread.Queue(nil,
         procedure
         begin
@@ -2640,7 +2528,7 @@ begin
           if Ok then
           begin
             UpdateStatus('Backup válido!', CLR_GREEN);
-            TStyledDialogHelper.Show(Self, sdkSuccess, 'Backup Válido!', 'Integridade confirmada em pasta temporária.', Msg);
+            TStyledDialogHelper.ShowValidationDetails(Self, 'Backup Válido!', 'Integridade confirmada em pasta temporária.', Msg, Report);
           end
           else
           begin
@@ -2843,10 +2731,10 @@ begin
           end
           else if Corrupted then
           begin
-            UpdateStatus('BACKUP CORROMPIDO!', CLR_RED);
+            UpdateStatus('Verificação do backup pendente — contate o suporte', CLR_AMBER);
             TStyledDialogHelper.Show(
-              Self, sdkError, 'Backup Corrompido!',
-              'A verificação de integridade detectou falha crítica.',
+              Self, sdkWarning, 'Atenção na Verificação do Backup',
+              'Não foi possível confirmar esta cópia de segurança.',
               Msg
             );
           end
@@ -2880,7 +2768,9 @@ begin
   if not EnsureDbCredentials(DbUser, DbPass) then Exit;
 
   RootDir := GetDefaultSystemDir;
-  GbakPath := Trim(FEdtGbakPath.Text);
+  GbakPath := FCfg.GbakPath;
+  if (GbakPath = '') or (not TFile.Exists(GbakPath)) then
+    GbakPath := DetectDefaultGbakPath(RootDir);
 
   FBusy := True;
   FBtnValidateRestore.Enabled := False;

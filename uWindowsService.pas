@@ -6,8 +6,8 @@
 
   - Nome padrão do serviço: AutoBackupSyndPonto (editável pelo usuário).
   - Descrição no services.msc: Serviço automático de backup e proteção do banco de dados do sistema SyndPonto.
-  - Monitora BKP\BKPAGENDA.INI a cada 15 segundos (dias/horários alteram sem reiniciar).
-  - Executa RunBackgroundJob (headless, Mutex, DPAPI/embutido, Dropbox) no horário marcado.
+  - Monitora HistoricoAutoBKP\BKPAGENDA.INI a cada 15 segundos (dias/horários alteram sem reiniciar).
+  - Executa RunBackgroundJob (headless, Mutex, DPAPI/embutido, SMTP) no horário marcado.
   - Também aceita disparo imediato via arquivo BKP\Message\backup-imediato.syn.
 }
 
@@ -451,7 +451,7 @@ begin
           Continue;
         end;
 
-        // 2. Recarrega BKP\BKPAGENDA.INI dinamicamente (sem reiniciar o serviço)
+        // 2. Recarrega HistoricoAutoBKP\BKPAGENDA.INI dinamicamente (sem reiniciar o serviço)
         Cfg := LoadAppConfig(Migrated);
         NowDt := Now;
         DayIdx := DayOfWeek(NowDt) - 1;   // Delphi: 1=Domingo..7=Sábado -> 0..6

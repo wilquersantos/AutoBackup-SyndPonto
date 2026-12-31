@@ -13,7 +13,7 @@
        - Confirma que o .fbk foi gerado e possui tamanho > 0 bytes.
     4. Pastas opcionais: Relatorio\, RelatorioPersonalizado\, CTeMDFe\database\, Debug\*.log, Historico\, LogPdv\.
     5. Compactação em .syn -> renomeia para <Nome>_<data>_BKP<seq>.zip -> valida ZIP (IsValid + FileCount > 0).
-    6. Atualiza BKP\BKPAUTOMATICO.INI, retenção local, Dropbox e SMTP (quando configurados).
+    6. Atualiza BKP\BKPAUTOMATICO.INI, retenção local e SMTP (quando configurado).
     7. Exporta ValidateBackupArchive para teste real de restauração (gbak -c -Z em %TEMP%).
 }
 
@@ -59,9 +59,11 @@ type
   end;
 
 const
-  GFIX_TIMEOUT_MS = 15 * 60 * 1000;          // 15 minutos
-  GBAK_TIMEOUT_MS = 60 * 60 * 1000;          // 60 minutos
-  GFIX_SHUTDOWN_TIMEOUT_MS = 120 * 1000;     // 2 minutos
+  GFIX_TIMEOUT_MS = 10 * 60 * 1000;          // 10 minutos
+  GBAK_TIMEOUT_MS = 30 * 60 * 1000;          // 30 minutos para backup
+  GBAK_VALIDATE_TIMEOUT_MS = 5 * 60 * 1000;  // 5 minutos para teste de restauração
+  GBAK_RESTORE_TIMEOUT_MS = 15 * 60 * 1000;  // 15 minutos para restauração
+  GFIX_SHUTDOWN_TIMEOUT_MS = 45 * 1000;      // 45 segundos para shutdown/online
 
 function PerformBackup(
   const ACfg: TAppConfig;
@@ -92,12 +94,17 @@ function ValidateBackupArchive(
   out AMsg: string
 ): Boolean;
 
+function ValidateBackupArchiveEx(
+  const ASrcPath, AGbakPath, ADbUser, ADbPass: string;
+  out AReport: TRestoreReport;
+  out AMsg: string
+): Boolean;
+
 implementation
 
 uses
   uLogger,
   uProcessRunner,
-  uDropbox,
   uRemoteSender,
   uGarbageCollector,
   uVolumeHelper,
@@ -133,15 +140,27 @@ begin
 end;
 
 procedure SafeRemoveFile(const APath: string);
+var
+  TryIdx: Integer;
 begin
   if APath = '' then
     Exit;
-  try
-    if TFile.Exists(APath) then
+  for TryIdx := 1 to 3 do
+  begin
+    try
+      if not TFile.Exists(APath) then
+        Exit;
       TFile.Delete(APath);
-  except
-    on E: Exception do
-      LogEvent('Aviso: não foi possível remover temporário ' + APath + ': ' + E.Message, 'WARN');
+      Exit;
+    except
+      on E: Exception do
+      begin
+        if TryIdx < 3 then
+          Sleep(400)
+        else
+          LogEvent('Aviso: não foi possível remover temporário ' + APath + ': ' + E.Message, 'WARN');
+      end;
+    end;
   end;
 end;
 
@@ -228,6 +247,46 @@ begin
   Result := True;
 end;
 
+function ResolveFirebirdDbTarget(const AGbakPath, ADbPath: string; out AUsingService: Boolean): string; forward;
+function EnsureIsolatedLockDir(const ABaseTempDir: string): string; forward;
+
+function IsDllMatchingCurrentProcess(const ADllPath: string): Boolean;
+var
+  FS: TFileStream;
+  MzSig: Word;
+  PeOffset: Cardinal;
+  PeSig: Cardinal;
+  Machine: Word;
+begin
+  Result := False;
+  if not TFile.Exists(ADllPath) then
+    Exit;
+  try
+    FS := TFileStream.Create(ADllPath, fmOpenRead or fmShareDenyNone);
+    try
+      if FS.Size < 64 then Exit;
+      FS.ReadBuffer(MzSig, SizeOf(MzSig));
+      if MzSig <> $5A4D then Exit;
+      FS.Seek($3C, soBeginning);
+      FS.ReadBuffer(PeOffset, SizeOf(PeOffset));
+      if Int64(PeOffset) + 6 > FS.Size then Exit;
+      FS.Seek(PeOffset, soBeginning);
+      FS.ReadBuffer(PeSig, SizeOf(PeSig));
+      if PeSig <> $00004550 then Exit;
+      FS.ReadBuffer(Machine, SizeOf(Machine));
+      {$IFDEF WIN64}
+      Result := (Machine = $8664);
+      {$ELSE}
+      Result := (Machine = $014C);
+      {$ENDIF}
+    finally
+      FS.Free;
+    end;
+  except
+    Result := False;
+  end;
+end;
+
 procedure QueryCompanyMetadata(
   const ADbPath, ADbUser, ADbPass, AGbakPath: string;
   out ADbLabel, ACnpj, AVersao, AInfoText: string
@@ -237,20 +296,24 @@ var
   Conn: TFDConnection;
   Qry: TFDQuery;
   DllPath, NomeFantasia: string;
+  UseFireDac: Boolean;
 begin
   ADbLabel := '';
   ACnpj := '';
   AVersao := '';
   AInfoText := '';
+  NomeFantasia := '';
   DriverLink := nil;
   Conn := nil;
   Qry := nil;
+  DllPath := TPath.Combine(ExtractFileDir(AGbakPath), 'fbclient.dll');
+  UseFireDac := IsDllMatchingCurrentProcess(DllPath);
+
+  if UseFireDac then
   try
     try
       DriverLink := TFDPhysFBDriverLink.Create(nil);
-      DllPath := TPath.Combine(ExtractFileDir(AGbakPath), 'fbclient.dll');
-      if TFile.Exists(DllPath) then
-        DriverLink.VendorLib := DllPath;
+      DriverLink.VendorLib := DllPath;
 
       Conn := TFDConnection.Create(nil);
       Conn.LoginPrompt := False;
@@ -366,13 +429,19 @@ begin
             'EXIT;' + sLineBreak,
             TEncoding.ASCII
           );
-          var OutTxt, ErrTxt: string;
-          var TimedOut: Boolean;
-          if RunProcessBounded(
-               Format('"%s" -q -i "%s" "%s"', [IsqlPath, SqlFile, ADbPath]),
-               BuildFirebirdEnv(ADbUser, ADbPass),
-               15000, OutTxt, ErrTxt, TimedOut, True
-             ) = 0 then
+          var OutTxt, ErrTxt, IsqlTarget, IsqlLock, FbDirLocal: string;
+          var TimedOut, IsqlUsingSvc: Boolean;
+          FbDirLocal := ExtractFileDir(AGbakPath);
+          IsqlTarget := ResolveFirebirdDbTarget(AGbakPath, ADbPath, IsqlUsingSvc);
+          IsqlLock := '';
+          if not IsqlUsingSvc then
+            IsqlLock := EnsureIsolatedLockDir(ExtractFileDir(SqlFile));
+          try
+            if RunProcessBounded(
+                 Format('"%s" -q -i "%s" "%s"', [IsqlPath, SqlFile, IsqlTarget]),
+                 BuildFirebirdEnv(ADbUser, ADbPass, ExtractFileDir(SqlFile), IsqlLock),
+                 15000, OutTxt, ErrTxt, TimedOut, True, FbDirLocal
+               ) = 0 then
           begin
             for var Line in OutTxt.Split([#13, #10]) do
             begin
@@ -408,6 +477,10 @@ begin
                 FormatDateTime('dd/mm/yyyy hh:nn:ss', Now), sLineBreak
               ]);
           end;
+          finally
+            if (IsqlLock <> '') and (IsqlLock <> ExtractFileDir(SqlFile)) then
+              SafeRemoveDir(IsqlLock);
+          end;
         except
         end;
       finally
@@ -417,33 +490,160 @@ begin
   end;
 end;
 
+function FindRunningFirebirdServiceName(const APreferredName: string): string;
+var
+  Candidates: TArray<string>;
+  C, OutText, ErrText, Line, CleanLine, SvcName: string;
+  TimedOut: Boolean;
+  P: Integer;
+begin
+  Result := '';
+  Candidates := [Trim(APreferredName), DEFAULT_FB_SERVICE_NAME, 'FirebirdServerDefaultInstance'];
+  for C in Candidates do
+    if (C <> '') and (QueryServiceState(C) = srsRunning) then
+      Exit(C);
+
+  // Busca genérica por qualquer serviço ativo cujo nome contenha "firebird"
+  try
+    if RunProcessBounded('sc query type= service state= active', nil, 8000, OutText, ErrText, TimedOut, True) = 0 then
+    begin
+      for Line in OutText.Split([#13, #10]) do
+      begin
+        CleanLine := Trim(Line);
+        if CleanLine.StartsWith('SERVICE_NAME:', True) then
+        begin
+          P := Pos(':', CleanLine);
+          SvcName := Trim(Copy(CleanLine, P + 1, MaxInt));
+          if (SvcName <> '') and (Pos('firebird', LowerCase(SvcName)) > 0) then
+            Exit(SvcName);
+        end;
+      end;
+    end;
+  except
+  end;
+end;
+
+function GetFirebirdServicePort(const AGbakPath: string): Integer;
+var
+  FbDir: string;
+  SvcCfg: TServiceSettings;
+begin
+  FbDir := ExtractFileDir(AGbakPath);
+  if ReadFirebirdConfPort(FbDir, Result) and (Result > 0) then
+    Exit;
+
+  SvcCfg := LoadServiceSettings;
+  if (SvcCfg.FirebirdPort > 0) and CheckTcpPort(SvcCfg.FirebirdPort).InUse then
+    Exit(SvcCfg.FirebirdPort);
+  if CheckTcpPort(3050).InUse then
+    Exit(3050);
+  if CheckTcpPort(3041).InUse then
+    Exit(3041);
+  if SvcCfg.FirebirdPort > 0 then
+    Result := SvcCfg.FirebirdPort
+  else
+    Result := 3050;
+end;
+
+function ResolveFirebirdDbTarget(const AGbakPath, ADbPath: string; out AUsingService: Boolean): string;
+var
+  SvcCfg: TServiceSettings;
+  RunningSvc: string;
+  Port: Integer;
+begin
+  if ADbPath.StartsWith('localhost', True) or ADbPath.StartsWith('127.0.0.1') then
+  begin
+    AUsingService := True;
+    Exit(ADbPath);
+  end;
+
+  SvcCfg := LoadServiceSettings;
+  RunningSvc := FindRunningFirebirdServiceName(SvcCfg.FirebirdServiceName);
+  if RunningSvc <> '' then
+  begin
+    Port := GetFirebirdServicePort(AGbakPath);
+    AUsingService := True;
+    if Port <> 3050 then
+      Result := Format('localhost/%d:%s', [Port, ADbPath])
+    else
+      Result := 'localhost:' + ADbPath;
+  end
+  else
+  begin
+    AUsingService := False;
+    Result := ADbPath;
+  end;
+end;
+
+procedure CleanupOrphanDirPattern(const ABaseDir, APattern: string; const ALogTag: string);
+var
+  Dirs: TArray<string>;
+  DirPath: string;
+  Cutoff: TDateTime;
+begin
+  try
+    if (ABaseDir = '') or (not TDirectory.Exists(ABaseDir)) then
+      Exit;
+    Cutoff := Now - (1.0 / 24.0); // remove apenas órfãos com mais de 1 hora
+    Dirs := TDirectory.GetDirectories(ABaseDir, APattern);
+    for DirPath in Dirs do
+    begin
+      try
+        if TDirectory.GetLastWriteTime(DirPath) >= Cutoff then
+          Continue;
+        TDirectory.Delete(DirPath, True);
+        LogEvent('Pasta temporária órfã removida: ' + ExtractFileName(DirPath), 'INFO', ALogTag);
+      except
+      end;
+    end;
+  except
+  end;
+end;
+
+function EnsureIsolatedLockDir(const ABaseTempDir: string): string;
+begin
+  // Mantido vazio: no Windows, Firebird 3.0 compartilha fb12_trace global em
+  // C:\ProgramData\firebird\. Definir FIREBIRD_LOCK customizado causa erro
+  // "Wrong file for memory mapping".
+  Result := '';
+end;
+
 function ValidateDatabase(
   const ADbPath, AGbakPath, ADbUser, ADbPass: string;
   out AMsg: string
 ): Boolean;
 var
-  GfixPath, CmdLine, OutText, ErrText, Combined, Matched: string;
+  GfixPath, FbDir, TargetDb, LockDir, CmdLine, OutText, ErrText, Combined, Matched: string;
   RC: DWORD;
-  TimedOut: Boolean;
+  TimedOut, UsingSvc: Boolean;
 begin
   AMsg := '';
+  FbDir := ExtractFileDir(AGbakPath);
   GfixPath := GetGfixPath(AGbakPath);
   if not TFile.Exists(GfixPath) then
   begin
-    AMsg := Format('Validação gfix ignorada: gfix.exe não encontrado em "%s".', [ExtractFileDir(AGbakPath)]);
+    AMsg := Format('Validação gfix ignorada: gfix.exe não encontrado em "%s".', [FbDir]);
     Exit(True);
   end;
 
-  CmdLine := Format('"%s" -v -full "%s"', [GfixPath, ADbPath]);
-  RC := RunProcessBounded(
-    CmdLine,
-    BuildFirebirdEnv(ADbUser, ADbPass),
-    GFIX_TIMEOUT_MS,
-    OutText,
-    ErrText,
-    TimedOut,
-    True
-  );
+  TargetDb := ResolveFirebirdDbTarget(AGbakPath, ADbPath, UsingSvc);
+  LockDir := '';
+  if not UsingSvc then
+    LockDir := ''; // Não altera FIREBIRD_LOCK (evita "Wrong file for memory mapping" no Firebird 3.0)
+  try
+    CmdLine := Format('"%s" -v -full "%s"', [GfixPath, TargetDb]);
+    RC := RunProcessBounded(
+      CmdLine,
+      BuildFirebirdEnv(ADbUser, ADbPass, ExtractFileDir(ADbPath), LockDir),
+      GFIX_TIMEOUT_MS,
+      OutText,
+      ErrText,
+      TimedOut,
+      True,
+      FbDir
+    );
+  finally
+  end;
 
   if TimedOut then
   begin
@@ -454,16 +654,24 @@ begin
   Combined := OutText + ' ' + ErrText;
   if (Pos('lock conflict', LowerCase(Combined)) > 0) or
      (Pos('object is in use', LowerCase(Combined)) > 0) or
-     (Pos('lock on database', LowerCase(Combined)) > 0) then
+     (Pos('lock on database', LowerCase(Combined)) > 0) or
+     (Pos('another engine instance', LowerCase(Combined)) > 0) or
+     (Pos('wrong file for memory mapping', LowerCase(Combined)) > 0) or
+     (Pos('shared memory region', LowerCase(Combined)) > 0) then
   begin
-    AMsg := Format('Validação gfix ignorada para "%s" (banco em uso / conflito de lock).', [ExtractFileName(ADbPath)]);
+    AMsg := Format('Validação gfix ignorada para "%s" (ambiente/sessão Firebird ocupada: %s).', [
+      ExtractFileName(ADbPath), Trim(ErrText + ' ' + OutText)
+    ]);
     Exit(True);
   end;
 
   if HasGbakCorruptionSignal(Combined, Matched) or
      (Pos('corrupt', LowerCase(Combined)) > 0) or
      (Pos('validation errors', LowerCase(Combined)) > 0) or
-     ((RC <> 0) and (Trim(ErrText) <> '')) then
+     (Pos('missing crypt plugin', LowerCase(Combined)) > 0) or
+     (Pos('page errors', LowerCase(Combined)) > 0) or
+     (Pos('record errors', LowerCase(Combined)) > 0) or
+     (Pos('index errors', LowerCase(Combined)) > 0) then
   begin
     AMsg := Format('Banco possivelmente corrompido (sinal: %s).%sDetalhes gfix:%s%s%s%s', [
       IfThen(Matched <> '', Matched, 'erro gfix'),
@@ -471,6 +679,13 @@ begin
     ]);
     Exit(False);
   end;
+
+  // Se gfix retornou erro não relacionado a corrupção (ex.: rede/permissão),
+  // registra aviso e deixa o gbak -backup + gbak -c validar de fato.
+  if (RC <> 0) and (Trim(ErrText + OutText) <> '') then
+    AMsg := Format('Validação gfix ignorada para "%s" (código %d: %s).', [
+      ExtractFileName(ADbPath), RC, Trim(ErrText + ' ' + OutText)
+    ]);
 
   Result := True;
 end;
@@ -706,17 +921,48 @@ begin
     else if ValidationMsg <> '' then
       LogEvent(ValidationMsg, 'WARN');
 
-    // gbak -backup -g -Z na cópia (credenciais via env, sem -pass na linha de comando)
-    CmdLine := Format('"%s" -backup -g -Z "%s" "%s"', [AGbakPath, TempFdbPath, TempFbkPath]);
-    RC := RunProcessBounded(
-      CmdLine,
-      BuildFirebirdEnv(ADbUser, ADbPass),
-      GBAK_TIMEOUT_MS,
-      OutText,
-      ErrText,
-      TimedOut,
-      True
-    );
+    // gbak -backup -g -Z na cópia via serviço Firebird (ou embedded com FIREBIRD_LOCK isolado)
+    var FbDirLocal := ExtractFileDir(AGbakPath);
+    var UsingSvc: Boolean;
+    var SrcTarget := ResolveFirebirdDbTarget(AGbakPath, TempFdbPath, UsingSvc);
+    var LockDir := '';
+    if not UsingSvc then
+      LockDir := EnsureIsolatedLockDir(ATempWorkDir);
+    try
+      CmdLine := Format('"%s" -backup -g -Z "%s" "%s"', [AGbakPath, SrcTarget, TempFbkPath]);
+      RC := RunProcessBounded(
+        CmdLine,
+        BuildFirebirdEnv(ADbUser, ADbPass, ATempWorkDir, LockDir),
+        GBAK_TIMEOUT_MS,
+        OutText,
+        ErrText,
+        TimedOut,
+        True,
+        FbDirLocal
+      );
+
+      // Fallback para embedded isolado se localhost/<porta> falhar (não em timeout)
+      if (not TimedOut) and (RC <> 0) and (SrcTarget <> TempFdbPath) then
+      begin
+        SafeRemoveFile(TempFbkPath);
+        if LockDir = '' then
+          LockDir := EnsureIsolatedLockDir(ATempWorkDir);
+        CmdLine := Format('"%s" -backup -g -Z "%s" "%s"', [AGbakPath, TempFdbPath, TempFbkPath]);
+        RC := RunProcessBounded(
+          CmdLine,
+          BuildFirebirdEnv(ADbUser, ADbPass, ATempWorkDir, LockDir),
+          GBAK_TIMEOUT_MS,
+          OutText,
+          ErrText,
+          TimedOut,
+          True,
+          FbDirLocal
+        );
+      end;
+    finally
+      if (LockDir <> '') and (LockDir <> ATempWorkDir) then
+        SafeRemoveDir(LockDir);
+    end;
     if TimedOut then
     begin
       AError := Format('Tempo limite excedido ao executar gbak em "%s" (%d min).', [ExtractFileName(AFdbFile), GBAK_TIMEOUT_MS div 60000]);
@@ -734,8 +980,7 @@ begin
 
     if RC <> 0 then
     begin
-      ACorrupted := True;
-      AError := Format('Erro no gbak (%s):%s%s', [ExtractFileName(AFdbFile), sLineBreak, ErrText]);
+      AError := Format('Erro no gbak (%s, código %d):%s%s', [ExtractFileName(AFdbFile), RC, sLineBreak, Trim(ErrText + ' ' + OutText)]);
       Exit;
     end;
 
@@ -793,10 +1038,21 @@ procedure HandleCorruptedBackupAlert(
   var AMsg: string
 );
 var
-  LogFile, AlertMsg: string;
+  LogFile, AlertMsg, SupportInfo: string;
 begin
-  LogEvent('BACKUP CORROMPIDO DETECTADO: ' + ADetailMsg, 'ERRO', 'BACKUP_CORROMPIDO');
+  // Detalhe técnico completo fica registrado apenas no log interno para o suporte
+  LogEvent('INSTABILIDADE/CORRUPCAO DETECTADA NA VERIFICACAO DO BACKUP: ' + ADetailMsg, 'ERRO', 'BACKUP_VERIFICACAO');
   LogFile := GetLogFilePath;
+
+  SupportInfo := Trim(ACfg.SupportContact);
+  if SupportInfo <> '' then
+    SupportInfo := sLineBreak + 'Contato do suporte: ' + SupportInfo;
+
+  // Mensagem amigável para o cliente final (abstrai termos técnicos e cabe no card visual)
+  AMsg :=
+    'Fique tranquilo(a): os dados em uso no sistema não foram alterados.' + sLineBreak +
+    'Identificamos uma instabilidade nesta cópia. Entre em contato com o suporte técnico para uma rápida verificação.' +
+    SupportInfo;
 
   if ACfg.RemoteEnabled and (Trim(ACfg.RemoteUser) <> '') and (ACfg.RemotePassPlain <> '') then
   begin
@@ -806,7 +1062,7 @@ begin
       AMsg := AMsg + sLineBreak + '[-] ' + AlertMsg;
   end
   else
-    AMsg := AMsg + sLineBreak + '[-] Configure e ative o e-mail (SMTP) para receber alertas automáticos de corrupção.';
+    AMsg := AMsg + sLineBreak + '[-] Dica: ative a aba E-mail (SMTP) para enviar avisos automáticos ao suporte.';
 end;
 
 function PerformBackup(
@@ -829,8 +1085,7 @@ function PerformBackupEx(
 var
   RootDir, Timestamp, TempWorkDir, FolderName, FullFolderPath: string;
   DbLabel, Cnpj, Versao, MetaText, MetaFilePath, OptDir: string;
-  TempSynPath, FinalZipPath, DropboxMsg, RemoteMsg, TmpMsg, FoundFolders, MountErr, DriveLetter, ZipErr: string;
-  CnpjFolder, DropboxDestFolder: string;
+  TempSynPath, FinalZipPath, RemoteMsg, TmpMsg, FoundFolders, MountErr, DriveLetter, ZipErr: string;
   TotalEstBytes, FreeAvail, TotalBytes, TotalFree: Int64;
   FdbFiles: TArray<string>;
   FdbFile, FdbErr: string;
@@ -922,8 +1177,12 @@ begin
   TempWorkDir := '';
   TempSynPath := '';
   try
-    if not TDirectory.Exists(ACfg.DestPath) then
-      TDirectory.CreateDirectory(ACfg.DestPath);
+    try
+      if not TDirectory.Exists(ACfg.DestPath) then
+        TDirectory.CreateDirectory(ACfg.DestPath);
+
+      CleanupOrphanDirPattern(ACfg.DestPath, 'temp_bkp_*', 'TEMP_LIMPEZA');
+      CleanupOrphanDirPattern(TPath.GetTempPath, 'spu_validate_*', 'TEMP_LIMPEZA');
 
     try
       if GetDiskFreeSpaceExW(PChar(ACfg.DestPath), FreeAvail, TotalBytes, @TotalFree) then
@@ -1081,7 +1340,6 @@ begin
     if not VerifyZipIntegrity(FinalZipPath, ZipEntries, ZipErr) then
     begin
       ACorrupted := True;
-      AMsg := 'Backup CORROMPIDO (falha na verificação do ZIP): ' + ZipErr;
       SafeRemoveFile(FinalZipPath);
       HandleCorruptedBackupAlert(ACfg, DbLabel, ZipErr, AMsg);
       Exit;
@@ -1094,7 +1352,6 @@ begin
       if not ValidateBackupArchive(FinalZipPath, ACfg.GbakPath, ADbUser, ADbPass, DeepValMsg) then
       begin
         ACorrupted := True;
-        AMsg := 'Backup CORROMPIDO (falha no teste de restauração do banco): ' + DeepValMsg;
         SafeRemoveFile(FinalZipPath);
         HandleCorruptedBackupAlert(ACfg, DbLabel, DeepValMsg, AMsg);
         Exit;
@@ -1116,26 +1373,6 @@ begin
         LogEvent('Aviso: falha na retenção/coleta de lixo: ' + E.Message, 'WARN');
     end;
 
-    DropboxMsg := '';
-    if (not State.BackupDropboxDesativado) or State.BackupDropboxForcado then
-    begin
-      CnpjFolder := TRegEx.Replace(Trim(Cnpj), '[^\d]', '');
-      if CnpjFolder = '' then
-        CnpjFolder := 'SEM_CNPJ';
-      DropboxDestFolder := DROPBOX_FOLDER_BACKUPS + '/' + CnpjFolder;
-
-      Ok := UploadToDropbox(FinalZipPath, '', DropboxDestFolder, True, TmpMsg);
-      if Ok then
-      begin
-        State.DataUltimoBkpDropbox := FormatDateTime('dd/mm/yyyy', Date);
-        DropboxMsg := sLineBreak + '[+] ' + TmpMsg;
-      end
-      else
-        DropboxMsg := sLineBreak + '[-] Aviso Dropbox: ' + TmpMsg;
-    end
-    else
-      DropboxMsg := sLineBreak + '[-] Dropbox desativado em BKPAUTOMATICO.INI.';
-
     SaveAutoState(State);
 
     RemoteMsg := '';
@@ -1149,7 +1386,7 @@ begin
     end;
 
     AMsg := Format(
-      'Backup concluído e verificado com sucesso!%sArquivo: %s%sPastas: %s (%d arquivo(s), %d banco(s) .fbk, %d entradas no ZIP%s)%s%s',
+      'Backup concluído e verificado com sucesso!%sArquivo: %s%sPastas: %s (%d arquivo(s), %d banco(s) .fbk, %d entradas no ZIP%s)%s',
       [
         sLineBreak,
         FinalZipPath,
@@ -1159,21 +1396,33 @@ begin
         FdbCount,
         ZipEntries,
         IfThen(SkippedCount > 0, Format(', %d ignorado(s)', [SkippedCount]), ''),
-        DropboxMsg,
         RemoteMsg
       ]
     );
     Result := True;
-  except
-    on E: Exception do
-      AMsg := E.Message;
+    except
+      on E: Exception do
+        AMsg := E.Message;
+    end;
+  finally
+    SafeRemoveFile(TempSynPath);
+    SafeRemoveDir(TempWorkDir);
+
+    if MountedExternal then
+      UnmountExternalDrive(DriveLetter, ACfg.TipoDrive, MountErr);
   end;
+end;
 
-  SafeRemoveFile(TempSynPath);
-  SafeRemoveDir(TempWorkDir);
+procedure CleanupOrphanRestoreDirs;
+begin
+  CleanupOrphanDirPattern(TPath.GetTempPath, 'spu_restore_*', 'TEMP_LIMPEZA');
+end;
 
-  if MountedExternal then
-    UnmountExternalDrive(DriveLetter, ACfg.TipoDrive, MountErr);
+function ResolveFirebirdRestoreTarget(const AGbakPath, ADestFdb: string): string;
+var
+  UsingSvc: Boolean;
+begin
+  Result := ResolveFirebirdDbTarget(AGbakPath, ADestFdb, UsingSvc);
 end;
 
 function RestoreSingleGbak(
@@ -1181,26 +1430,28 @@ function RestoreSingleGbak(
   out AError: string
 ): Boolean;
 var
-  DestDir, FinalDest, GfixPath, CmdLine, OutText, ErrText: string;
+  DestDir, FinalDest, ShutdownDest, GfixPath, CmdLine, OutText, ErrText: string;
   RC: DWORD;
-  TimedOut: Boolean;
+  TimedOut, DummyTO, DidShutdown: Boolean;
 begin
   Result := False;
   AError := '';
+  DidShutdown := False;
 
   DestDir := ExtractFileDir(ADestFdb);
   if (DestDir <> '') and not TDirectory.Exists(DestDir) then
     TDirectory.CreateDirectory(DestDir);
 
-  FinalDest := ADestFdb;
-  if not (FinalDest.StartsWith('localhost:', True) or FinalDest.StartsWith('127.0.0.1:')) then
-    FinalDest := 'localhost:' + FinalDest;
-
+  EnsureFirebirdServiceRunning(AGbakPath);
+  FinalDest := ResolveFirebirdRestoreTarget(AGbakPath, ADestFdb);
+  ShutdownDest := FinalDest;
   GfixPath := GetGfixPath(AGbakPath);
-  if TFile.Exists(GfixPath) then
+
+  if TFile.Exists(GfixPath) and TFile.Exists(ADestFdb) then
   begin
-    CmdLine := Format('"%s" "%s" -shut full -force 0', [GfixPath, FinalDest]);
-    RunProcessBounded(
+    LogEvent('Restauração etapa gfix (-shut full): ' + ShutdownDest, 'INFO', 'RESTAURACAO_GFIX');
+    CmdLine := Format('"%s" "%s" -shut full -force 0', [GfixPath, ShutdownDest]);
+    RC := RunProcessBounded(
       CmdLine,
       BuildFirebirdEnv(ADbUser, ADbPass),
       GFIX_SHUTDOWN_TIMEOUT_MS,
@@ -1209,28 +1460,67 @@ begin
       TimedOut,
       True
     );
+    if TimedOut then
+      LogEvent('Aviso: gfix -shut full excedeu tempo limite (' + IntToStr(GFIX_SHUTDOWN_TIMEOUT_MS div 1000) + 's) em ' + ShutdownDest, 'WARN', 'RESTAURACAO_GFIX_TIMEOUT')
+    else if RC = 0 then
+      DidShutdown := True
+    else
+      LogEvent(Format('Aviso: gfix -shut full retornou código %d em %s (%s).', [RC, ShutdownDest, Trim(ErrText + ' ' + OutText)]), 'WARN', 'RESTAURACAO_GFIX');
   end;
 
+  LogEvent(Format('Restauração etapa gbak (-rep): %s -> %s', [ExtractFileName(ASrcGbak), FinalDest]), 'INFO', 'RESTAURACAO_GBAK');
   CmdLine := Format('"%s" -rep "%s" "%s"', [AGbakPath, ASrcGbak, FinalDest]);
   RC := RunProcessBounded(
     CmdLine,
     BuildFirebirdEnv(ADbUser, ADbPass),
-    GBAK_TIMEOUT_MS,
+    GBAK_RESTORE_TIMEOUT_MS,
     OutText,
     ErrText,
     TimedOut,
     True
   );
+
+  // Fallback para caminho local direto se localhost/<porta> falhar (não em timeout)
+  if (not TimedOut) and (RC <> 0) and (FinalDest <> ADestFdb) then
+  begin
+    LogEvent(Format('gbak via %s falhou (código %d: %s) — tentando restauração local direta: %s', [
+      FinalDest, RC, Trim(ErrText + ' ' + OutText), ADestFdb
+    ]), 'WARN', 'RESTAURACAO_FALLBACK');
+    FinalDest := ADestFdb;
+    CmdLine := Format('"%s" -rep "%s" "%s"', [AGbakPath, ASrcGbak, FinalDest]);
+    RC := RunProcessBounded(
+      CmdLine,
+      BuildFirebirdEnv(ADbUser, ADbPass),
+      GBAK_RESTORE_TIMEOUT_MS,
+      OutText,
+      ErrText,
+      TimedOut,
+      True
+    );
+  end;
+
   if TimedOut then
   begin
-    AError := Format('Tempo limite excedido ao restaurar com gbak (%d min).', [GBAK_TIMEOUT_MS div 60000]);
+    if DidShutdown and TFile.Exists(GfixPath) then
+      RunProcessBounded(Format('"%s" "%s" -online', [GfixPath, ShutdownDest]), BuildFirebirdEnv(ADbUser, ADbPass), GFIX_SHUTDOWN_TIMEOUT_MS, OutText, ErrText, DummyTO, True);
+    AError := Format('Tempo limite excedido ao restaurar com gbak (%d min). Verifique se o banco está em uso pelo sistema.', [GBAK_RESTORE_TIMEOUT_MS div 60000]);
+    LogEvent(AError, 'ERRO', 'RESTAURACAO_TIMEOUT');
     Exit;
   end;
+
   if RC <> 0 then
   begin
-    AError := 'Erro no gbak ao restaurar:' + sLineBreak + ErrText;
+    if DidShutdown and TFile.Exists(GfixPath) then
+      RunProcessBounded(Format('"%s" "%s" -online', [GfixPath, ShutdownDest]), BuildFirebirdEnv(ADbUser, ADbPass), GFIX_SHUTDOWN_TIMEOUT_MS, OutText, ErrText, DummyTO, True);
+    AError := Format('Erro no gbak ao restaurar (código %d):%s%s', [RC, sLineBreak, Trim(ErrText + ' ' + OutText)]);
+    LogEvent(AError, 'ERRO', 'RESTAURACAO_GBAK_ERRO');
     Exit;
   end;
+
+  if TFile.Exists(GfixPath) then
+    RunProcessBounded(Format('"%s" "%s" -online', [GfixPath, FinalDest]), BuildFirebirdEnv(ADbUser, ADbPass), GFIX_SHUTDOWN_TIMEOUT_MS, OutText, ErrText, DummyTO, True);
+
+  LogEvent('Banco restaurado com sucesso em: ' + ADestFdb, 'SUCESSO', 'RESTAURACAO_GBAK_OK');
   Result := True;
 end;
 
@@ -1240,9 +1530,9 @@ function TestRestoreSingleFbk(
   out AError: string
 ): Boolean;
 var
-  TempFdb, CmdLine, OutText, ErrText, Matched: string;
+  TempFdb, TargetFdb, FbDir, LockDir, CmdLine, OutText, ErrText, Matched: string;
   RC: DWORD;
-  TimedOut: Boolean;
+  TimedOut, UsingSvc: Boolean;
   FbkSize, FdbSize: Int64;
 begin
   Result := False;
@@ -1256,22 +1546,58 @@ begin
     Exit;
   end;
 
+  FbDir := ExtractFileDir(AGbakPath);
   TempFdb := TPath.Combine(ATempDir, Format('test_restore_%s.fdb', [TPath.GetFileNameWithoutExtension(ASrcFbk)]));
   SafeRemoveFile(TempFdb);
+  LockDir := '';
   try
-    CmdLine := Format('"%s" -c -Z "%s" "%s"', [AGbakPath, ASrcFbk, TempFdb]);
+    EnsureFirebirdServiceRunning(AGbakPath);
+    TargetFdb := ResolveFirebirdDbTarget(AGbakPath, TempFdb, UsingSvc);
+    if not UsingSvc then
+      LockDir := EnsureIsolatedLockDir(ATempDir);
+
+    // Usa o servidor Firebird em execução (localhost/<porta>) para evitar conflito
+    // cross-session / deadlock do modo embedded sob LocalSystem (Session 0).
+    CmdLine := Format('"%s" -c -Z "%s" "%s"', [AGbakPath, ASrcFbk, TargetFdb]);
     RC := RunProcessBounded(
       CmdLine,
-      BuildFirebirdEnv(ADbUser, ADbPass),
-      GBAK_TIMEOUT_MS,
+      BuildFirebirdEnv(ADbUser, ADbPass, ATempDir, LockDir),
+      GBAK_VALIDATE_TIMEOUT_MS,
       OutText,
       ErrText,
       TimedOut,
-      True
+      True,
+      FbDir
     );
+
+    // Fallback para embedded isolado apenas se localhost/<porta> falhar (não em timeout)
+    if (not TimedOut) and (RC <> 0) and (TargetFdb <> TempFdb) then
+    begin
+      LogEvent(Format('Teste gbak -c via %s falhou (código %d: %s) — tentando modo local isolado.', [
+        TargetFdb, RC, Trim(ErrText + ' ' + OutText)
+      ]), 'WARN', 'INTEGRIDADE_FALLBACK');
+      SafeRemoveFile(TempFdb);
+      if LockDir = '' then
+        LockDir := EnsureIsolatedLockDir(ATempDir);
+      TargetFdb := TempFdb;
+      CmdLine := Format('"%s" -c -Z "%s" "%s"', [AGbakPath, ASrcFbk, TargetFdb]);
+      RC := RunProcessBounded(
+        CmdLine,
+        BuildFirebirdEnv(ADbUser, ADbPass, ATempDir, LockDir),
+        GBAK_VALIDATE_TIMEOUT_MS,
+        OutText,
+        ErrText,
+        TimedOut,
+        True,
+        FbDir
+      );
+    end;
+
     if TimedOut then
     begin
-      AError := Format('Tempo limite excedido ao testar restauração de "%s".', [ExtractFileName(ASrcFbk)]);
+      AError := Format('Tempo limite excedido ao testar restauração de "%s" (%d min, destino: %s).', [
+        ExtractFileName(ASrcFbk), GBAK_VALIDATE_TIMEOUT_MS div 60000, TargetFdb
+      ]);
       Exit;
     end;
     if HasGbakCorruptionSignal(OutText + ' ' + ErrText, Matched) then
@@ -1281,7 +1607,7 @@ begin
     end;
     if RC <> 0 then
     begin
-      AError := Format('Falha no gbak -c em "%s" (código %d): %s', [ExtractFileName(ASrcFbk), RC, Trim(ErrText + ' ' + OutText)]);
+      AError := Format('Falha no gbak -c em "%s" (código %d, destino: %s): %s', [ExtractFileName(ASrcFbk), RC, TargetFdb, Trim(ErrText + ' ' + OutText)]);
       Exit;
     end;
 
@@ -1292,12 +1618,14 @@ begin
       Exit;
     end;
 
-    AOutInfo := Format('%s (%.2f MB -> teste restaurado %.2f MB OK)', [
-      ExtractFileName(ASrcFbk), FbkSize / (1024 * 1024), FdbSize / (1024 * 1024)
+    AOutInfo := Format('(%.2f MB → %.2f MB restaurado)', [
+      FbkSize / (1024 * 1024), FdbSize / (1024 * 1024)
     ]);
     Result := True;
   finally
     SafeRemoveFile(TempFdb);
+    if (LockDir <> '') and (LockDir <> ATempDir) then
+      SafeRemoveDir(LockDir);
   end;
 end;
 
@@ -1306,20 +1634,57 @@ begin
   Result := SameText(AExt, '.fbk') or SameText(AExt, '.gbak');
 end;
 
+procedure AppendRestoreItem(
+  var AReport: TRestoreReport;
+  const ARelPath, AFolderGroup: string;
+  ASizeBytes: Int64;
+  AIsDatabase: Boolean
+);
+var
+  Idx: Integer;
+begin
+  Idx := Length(AReport.Items);
+  SetLength(AReport.Items, Idx + 1);
+  AReport.Items[Idx].RelPath := ARelPath;
+  AReport.Items[Idx].FolderGroup := AFolderGroup;
+  AReport.Items[Idx].SizeBytes := ASizeBytes;
+  AReport.Items[Idx].IsDatabase := AIsDatabase;
+  Inc(AReport.TotalBytes, ASizeBytes);
+end;
+
 function ValidateBackupArchive(
   const ASrcPath, AGbakPath, ADbUser, ADbPass: string;
   out AMsg: string
 ): Boolean;
 var
-  Ext, TempDir, SafeRel, TempFbk, ZipErr, EntryInfo, EntryErr, Details: string;
+  DummyReport: TRestoreReport;
+begin
+  Result := ValidateBackupArchiveEx(ASrcPath, AGbakPath, ADbUser, ADbPass, DummyReport, AMsg);
+end;
+
+function ValidateBackupArchiveEx(
+  const ASrcPath, AGbakPath, ADbUser, ADbPass: string;
+  out AReport: TRestoreReport;
+  out AMsg: string
+): Boolean;
+var
+  Ext, TempDir, SafeRel, TopFolder, TempFbk, ZipErr, EntryInfo, EntryErr, Details: string;
   Zip: TZipFile;
   EntryStream: TStream;
   OutStream: TFileStream;
   Header: TZipHeader;
   I, EntryCount, TestedDbs: Integer;
+  ItemSize: Int64;
+  IsDb: Boolean;
 begin
   Result := False;
   AMsg := '';
+  AReport.SourceFile := ASrcPath;
+  AReport.TargetRoot := '';
+  AReport.RestoredDbs := 0;
+  AReport.RestoredFiles := 0;
+  AReport.TotalBytes := 0;
+  SetLength(AReport.Items, 0);
 
   if (ASrcPath = '') or (AGbakPath = '') or (ADbUser = '') or (ADbPass = '') then
   begin
@@ -1343,7 +1708,12 @@ begin
   TestedDbs := 0;
 
   try
-    TDirectory.CreateDirectory(TempDir);
+    try
+      TDirectory.CreateDirectory(TempDir);
+    except
+      TempDir := TPath.Combine(GetBkpDir, Format('spu_val_%d_%d', [GetCurrentProcessId, GetTickCount]));
+      TDirectory.CreateDirectory(TempDir);
+    end;
 
     if IsBackupDbExt(Ext) then
     begin
@@ -1352,7 +1722,12 @@ begin
         AMsg := 'Backup INVÁLIDO: ' + EntryErr;
         Exit;
       end;
-      AMsg := 'Backup VÁLIDO (teste real de restauração concluído em pasta temporária):' + sLineBreak + '• ' + EntryInfo;
+      ItemSize := GetFileSizeBytes(ASrcPath);
+      AReport.RestoredDbs := 1;
+      AppendRestoreItem(AReport, ExtractFileName(ASrcPath), '(Avulso)', ItemSize, True);
+      AMsg := 'Tudo certo com este arquivo!' + sLineBreak +
+              'Banco de dados verificado com sucesso:' + sLineBreak +
+              '• ' + ExtractFileName(ASrcPath) + ' ' + EntryInfo;
       Exit(True);
     end;
 
@@ -1381,7 +1756,15 @@ begin
           Exit;
         end;
 
-        if IsBackupDbExt(ExtractFileExt(SafeRel)) then
+        if Pos(PathDelim, SafeRel) > 0 then
+          TopFolder := SafeRel.Split([PathDelim])[0]
+        else
+          TopFolder := '(Raiz)';
+
+        ItemSize := Int64(Zip.FileInfos[I].UncompressedSize);
+        IsDb := IsBackupDbExt(ExtractFileExt(SafeRel));
+
+        if IsDb then
         begin
           TempFbk := TPath.Combine(TempDir, Format('val_%d_%s', [I, ExtractFileName(SafeRel)]));
           Zip.Read(I, EntryStream, Header);
@@ -1402,11 +1785,18 @@ begin
               AMsg := Format('Backup INVÁLIDO no banco "%s": %s', [SafeRel, EntryErr]);
               Exit;
             end;
-            Details := Details + sLineBreak + '• ' + SafeRel + ' — ' + EntryInfo;
+            Details := Details + sLineBreak + '• ' + SafeRel + ' ' + EntryInfo;
             Inc(TestedDbs);
+            Inc(AReport.RestoredDbs);
+            AppendRestoreItem(AReport, SafeRel, TopFolder, ItemSize, True);
           finally
             SafeRemoveFile(TempFbk);
           end;
+        end
+        else
+        begin
+          Inc(AReport.RestoredFiles);
+          AppendRestoreItem(AReport, SafeRel, TopFolder, ItemSize, False);
         end;
       end;
     finally
@@ -1415,36 +1805,18 @@ begin
 
     if TestedDbs = 0 then
     begin
-      AMsg := Format('ZIP íntegro (%d entradas), mas nenhum arquivo .fbk/.gbak foi encontrado para teste de restauração.', [EntryCount]);
+      AMsg := Format('ZIP íntegro (%d itens), mas nenhum banco (.fbk/.gbak) foi encontrado para verificação.', [EntryCount]);
       Exit(False);
     end;
 
     AMsg := Format(
-      'Backup VÁLIDO! ZIP íntegro (%d entradas) e %d banco(s) testado(s) com restauração temporária:%s',
+      'Arquivo íntegro (%d itens) e %d banco(s) verificado(s) com sucesso:%s',
       [EntryCount, TestedDbs, Details]
     );
     Result := True;
   finally
     SafeRemoveDir(TempDir);
   end;
-end;
-
-procedure AppendRestoreItem(
-  var AReport: TRestoreReport;
-  const ARelPath, AFolderGroup: string;
-  ASizeBytes: Int64;
-  AIsDatabase: Boolean
-);
-var
-  Idx: Integer;
-begin
-  Idx := Length(AReport.Items);
-  SetLength(AReport.Items, Idx + 1);
-  AReport.Items[Idx].RelPath := ARelPath;
-  AReport.Items[Idx].FolderGroup := AFolderGroup;
-  AReport.Items[Idx].SizeBytes := ASizeBytes;
-  AReport.Items[Idx].IsDatabase := AIsDatabase;
-  Inc(AReport.TotalBytes, ASizeBytes);
 end;
 
 function PerformRestore(
@@ -1525,7 +1897,8 @@ begin
     Exit;
   end;
 
-  TempRestoreDir := TPath.Combine(TPath.GetTempPath, Format('spu_restore_%d', [GetCurrentProcessId]));
+  CleanupOrphanRestoreDirs;
+  TempRestoreDir := TPath.Combine(TPath.GetTempPath, Format('spu_restore_%d_%d', [GetCurrentProcessId, GetTickCount]));
 
   try
     TDirectory.CreateDirectory(TempRestoreDir);
@@ -1569,6 +1942,7 @@ begin
           if SameText(TopFolder, 'Debug') or
              SameText(TopFolder, 'Historico') or
              SameText(TopFolder, LOGS_FOLDER_NAME) or
+             SameText(TopFolder, 'historico_autobkp') or
              SameText(TopFolder, 'LogPdv') then
             Continue;
           // Ignora arquivo informativo solto na raiz (ex.: Versao_SyndPonto_*.txt)

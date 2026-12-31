@@ -100,13 +100,11 @@
         <DCCReference Include="uDbMaintenance.pas"/>
         <DCCReference Include="uGarbageCollector.pas"/>
         <DCCReference Include="uVolumeHelper.pas"/>
-        <DCCReference Include="uDropbox.pas"/>
         <DCCReference Include="uRemoteSender.pas"/>
         <DCCReference Include="uBackupEngine.pas"/>
         <DCCReference Include="uTaskScheduler.pas"/>
         <DCCReference Include="uBackgroundJob.pas"/>
         <DCCReference Include="uWindowsService.pas"/>
-        <DCCReference Include="uUpdater.pas"/>
         <DCCReference Include="uLoginForm.pas"/>
         <DCCReference Include="uMainForm.pas"/>
         <BuildConfiguration Include="Base">

@@ -1,11 +1,11 @@
 ﻿unit uConfig;
 
 {
-  Gerenciamento estrito dos arquivos de configuração e estado no padrão Syndata:
-    - BKP\BKPAGENDA.INI     ([SYNDATA], [DIAS], [HORARIOS], [TRANSMISSAO])
-    - BKP\BKPAUTOMATICO.INI ([SYNDATA]: datas, sequencial, flags Dropbox/Auto)
-    - BKP\Message\backup-imediato.syn (IPC de disparo imediato)
-  Protegidos por ACL restrita (SYSTEM + Administradores) e senha ACESSO em Windows DPAPI.
+  Gerenciamento dos arquivos de configuração e estado na pasta HistoricoAutoBKP:
+    - HistoricoAutoBKP\BKPAGENDA.INI     ([SYNDATA], [DIAS], [HORARIOS], [TRANSMISSAO])
+    - HistoricoAutoBKP\BKPAUTOMATICO.INI ([SYNDATA]: datas, sequencial, flags)
+    - HistoricoAutoBKP\Message\backup-imediato.syn (IPC de disparo imediato)
+  Mantém permissões normais do Windows na pasta (senha ACESSO protegida via Windows DPAPI).
 }
 
 interface
@@ -119,7 +119,7 @@ end;
 
 function GetBkpDir: string;
 begin
-  Result := TPath.Combine(GetDefaultSystemDir, 'BKP');
+  Result := TPath.Combine(GetDefaultSystemDir, LOGS_FOLDER_NAME);
 end;
 
 function GetConfigFilePath: string;
@@ -200,31 +200,98 @@ var
   S: string;
   Idx: Integer;
 begin
-  S := ExcludeTrailingPathDelimiter(Trim(APath));
+  S := ExcludeTrailingPathDelimiter(Trim(APath).Replace('/', '\'));
   Idx := Pos('\DROPBOX', UpperCase(S));
   if Idx > 0 then
     S := Copy(S, 1, Idx - 1);
   Result := ExcludeTrailingPathDelimiter(S);
 end;
 
+function IsOs64Bit: Boolean;
+var
+  SysInfo: TSystemInfo;
+begin
+  ZeroMemory(@SysInfo, SizeOf(SysInfo));
+  GetNativeSystemInfo(SysInfo);
+  // 9 = PROCESSOR_ARCHITECTURE_AMD64, 12 = PROCESSOR_ARCHITECTURE_ARM64
+  Result := (SysInfo.wProcessorArchitecture = 9) or (SysInfo.wProcessorArchitecture = 12);
+end;
+
+function FindGbakInSubdirs(const ABaseDir, APreferToken, AExcludeToken: string): string;
+var
+  Dirs: TArray<string>;
+  D, Candidate, Leaf: string;
+begin
+  Result := '';
+  if not TDirectory.Exists(ABaseDir) then
+    Exit;
+  try
+    Dirs := TDirectory.GetDirectories(ABaseDir);
+    for D in Dirs do
+    begin
+      Leaf := LowerCase(ExtractFileName(D));
+      if (AExcludeToken <> '') and (Pos(LowerCase(AExcludeToken), Leaf) > 0) then
+        Continue;
+      if (APreferToken <> '') and (Pos(LowerCase(APreferToken), Leaf) = 0) then
+        Continue;
+      Candidate := TPath.Combine(D, 'gbak.exe');
+      if TFile.Exists(Candidate) then
+        Exit(Candidate);
+    end;
+  except
+  end;
+end;
+
 function DetectDefaultGbakPath(const ARootDir: string): string;
 var
+  FbRoot, Preferred, Fallback, Found: string;
+  Is64: Boolean;
   Candidates: TArray<string>;
-  C, FromPath: string;
+  C: string;
 begin
-  Candidates := [
-    TPath.Combine(ARootDir, 'firebird\Firebird-3.0.10_64\gbak.exe'),
-    TPath.Combine(ARootDir, 'firebird\Firebird-3.0.10_32\gbak.exe'),
-    'C:\SyndPonto\Firebird\Firebird-3.0.10_64\gbak.exe',
-    'C:\Program Files\Firebird\Firebird_3_0\gbak.exe',
-    'C:\Program Files (x86)\Firebird\Firebird_3_0\gbak.exe'
-  ];
-  for C in Candidates do
-    if TFile.Exists(C) then
-      Exit(C);
+  Is64 := IsOs64Bit;
+  FbRoot := TPath.Combine(ARootDir, 'firebird');
 
-  FromPath := TPath.Combine(ARootDir, 'firebird\Firebird-3.0.10_64\gbak.exe');
-  Result := FromPath;
+  if Is64 then
+  begin
+    Preferred := TPath.Combine(FbRoot, 'Firebird-3.0.10_64\gbak.exe');
+    Fallback  := TPath.Combine(FbRoot, 'Firebird-3.0.10_32\gbak.exe');
+    if TFile.Exists(Preferred) then Exit(Preferred);
+    Found := FindGbakInSubdirs(FbRoot, '64', '');
+    if Found <> '' then Exit(Found);
+    if TFile.Exists(Fallback) then Exit(Fallback);
+    Found := FindGbakInSubdirs(FbRoot, '', '');
+    if Found <> '' then Exit(Found);
+
+    Candidates := [
+      'C:\Program Files\Firebird\Firebird_3_0\gbak.exe',
+      'C:\Program Files (x86)\Firebird\Firebird_3_0\gbak.exe'
+    ];
+    for C in Candidates do
+      if TFile.Exists(C) then Exit(C);
+    Found := FindGbakInSubdirs('C:\Program Files\Firebird', '', '');
+    if Found <> '' then Exit(Found);
+    Found := FindGbakInSubdirs('C:\Program Files (x86)\Firebird', '', '');
+    if Found <> '' then Exit(Found);
+
+    Result := Preferred;
+  end
+  else
+  begin
+    Preferred := TPath.Combine(FbRoot, 'Firebird-3.0.10_32\gbak.exe');
+    if TFile.Exists(Preferred) then Exit(Preferred);
+    Found := FindGbakInSubdirs(FbRoot, '32', '64');
+    if Found <> '' then Exit(Found);
+    Found := FindGbakInSubdirs(FbRoot, '', '64');
+    if Found <> '' then Exit(Found);
+
+    if TFile.Exists('C:\Program Files\Firebird\Firebird_3_0\gbak.exe') then
+      Exit('C:\Program Files\Firebird\Firebird_3_0\gbak.exe');
+    Found := FindGbakInSubdirs('C:\Program Files\Firebird', '', '64');
+    if Found <> '' then Exit(Found);
+
+    Result := Preferred;
+  end;
 end;
 
 function GetBackupFoldersSummary(const ARootDir: string): string;
@@ -304,25 +371,10 @@ begin
 end;
 
 procedure ApplyRestrictedAcl(const ATargetPath: string; AIsDir: Boolean);
-var
-  Perm, CmdLine, OutText, ErrText: string;
-  RC: DWORD;
-  TimedOut: Boolean;
 begin
-  if (not TFile.Exists(ATargetPath)) and (not TDirectory.Exists(ATargetPath)) then
-    Exit;
-
-  if AIsDir then
-    Perm := '(OI)(CI)F'
-  else
-    Perm := 'F';
-
-  CmdLine := Format('icacls "%s" /inheritance:r /grant:r "*%s:%s" "*%s:%s"', [
-    ATargetPath, SYSTEM_SID, Perm, ADMINS_SID, Perm
-  ]);
-  RC := RunProcessBounded(CmdLine, nil, 15000, OutText, ErrText, TimedOut, True);
-  if TimedOut or (RC <> 0) then
-    LogEvent('Aviso: falha ao aplicar ACL restrita em ' + ATargetPath + ': ' + Trim(ErrText), 'WARN');
+  // Mantém permissões normais herdadas do Windows para que o usuário possa
+  // abrir e gerenciar HistoricoAutoBKP (logs e arquivos .INI).
+  // Senhas continuam protegidas via Windows DPAPI (DPAPI:...).
 end;
 
 function LoadAppConfig(out AMigratedPassword: Boolean): TAppConfig;
@@ -337,27 +389,34 @@ begin
   CfgPath := GetConfigFilePath;
   if not TFile.Exists(CfgPath) then
   begin
-    // Compatibilidade: tenta ler AutoBkp\config.ini se BKPAGENDA.INI ainda não existir
-    LegacyPath := TPath.Combine(TPath.Combine(GetAppDir, 'AutoBkp'), 'config.ini');
+    // Compatibilidade: lê BKP\BKPAGENDA.INI legado (sem travar a pasta) se existir
+    LegacyPath := TPath.Combine(TPath.Combine(GetDefaultSystemDir, 'BKP'), 'BKPAGENDA.INI');
     if TFile.Exists(LegacyPath) then
+      CfgPath := LegacyPath
+    else
     begin
-      try
-        Ini := TMemIniFile.Create(LegacyPath, TEncoding.UTF8);
+      // Compatibilidade: tenta ler AutoBkp\config.ini se BKPAGENDA.INI ainda não existir
+      LegacyPath := TPath.Combine(TPath.Combine(GetAppDir, 'AutoBkp'), 'config.ini');
+      if TFile.Exists(LegacyPath) then
+      begin
         try
-          Result.DestPath := NormalizeDestPath(Ini.ReadString('Settings', 'dest_path', ''));
-          Result.GbakPath := Trim(Ini.ReadString('Settings', 'gbak_path', Result.GbakPath));
-          Result.RetentionDays := Ini.ReadInteger('Settings', 'retention_days', 5);
-          Result.RemoteHost := Trim(Ini.ReadString('Settings', 'remote_host', ''));
-          Result.RemoteUser := Trim(Ini.ReadString('Settings', 'remote_user', ''));
-          RawPass := Ini.ReadString('Settings', 'remote_pass', '');
-          Result.RemotePassPlain := UnprotectSecret(RawPass, AMigratedPassword);
-        finally
-          Ini.Free;
+          Ini := TMemIniFile.Create(LegacyPath, TEncoding.UTF8);
+          try
+            Result.DestPath := NormalizeDestPath(Ini.ReadString('Settings', 'dest_path', ''));
+            Result.GbakPath := Trim(Ini.ReadString('Settings', 'gbak_path', Result.GbakPath));
+            Result.RetentionDays := Ini.ReadInteger('Settings', 'retention_days', 5);
+            Result.RemoteHost := Trim(Ini.ReadString('Settings', 'remote_host', ''));
+            Result.RemoteUser := Trim(Ini.ReadString('Settings', 'remote_user', ''));
+            RawPass := Ini.ReadString('Settings', 'remote_pass', '');
+            Result.RemotePassPlain := UnprotectSecret(RawPass, AMigratedPassword);
+          finally
+            Ini.Free;
+          end;
+        except
         end;
-      except
       end;
+      Exit;
     end;
-    Exit;
   end;
 
   try
@@ -381,6 +440,8 @@ begin
       Result.NomeVolumeUnidade := Trim(Ini.ReadString('SYNDATA', 'NOME_VOLUME_UNIDADE', ''));
       Result.NomeServico := Trim(Ini.ReadString('SYNDATA', 'NOME_SERVICO', Result.NomeServico));
       Result.GbakPath := Trim(Ini.ReadString('SYNDATA', 'GBAK_PATH', Result.GbakPath));
+      if (Result.GbakPath = '') or (not TFile.Exists(Result.GbakPath)) then
+        Result.GbakPath := DetectDefaultGbakPath(GetDefaultSystemDir);
       Result.ExtraFolders := Trim(Ini.ReadString('SYNDATA', 'PASTAS_EXTRAS', ''));
 
       // [DIAS]
@@ -535,7 +596,11 @@ begin
 
   Path := GetAutoStateFilePath;
   if not TFile.Exists(Path) then
-    Exit;
+  begin
+    Path := TPath.Combine(TPath.Combine(GetDefaultSystemDir, 'BKP'), 'BKPAUTOMATICO.INI');
+    if not TFile.Exists(Path) then
+      Exit;
+  end;
 
   try
     Ini := TMemIniFile.Create(Path, TEncoding.UTF8);

@@ -5,8 +5,8 @@
   - NÃO usa VCL nem exibe GUI.
   - NÃO pede Senha do Dia (passa direto).
   - Adquire Mutex nomeado do Windows para impedir execuções paralelas.
-  - Lê BKP\BKPAGENDA.INI e atualiza BKP\BKPAUTOMATICO.INI.
-  - Em caso de falha, envia log de erro por e-mail e tenta enviar log ao Dropbox (/SyndataUtils).
+  - Lê HistoricoAutoBKP\BKPAGENDA.INI e atualiza HistoricoAutoBKP\BKPAUTOMATICO.INI.
+  - Em caso de falha ou corrupção, envia alerta por e-mail quando SMTP estiver ativo.
 }
 
 interface
@@ -23,12 +23,11 @@ uses
   uConfig,
   uSecrets,
   uBackupEngine,
-  uRemoteSender,
-  uDropbox;
+  uRemoteSender;
 
 procedure RunBackgroundJob;
 var
-  Prefix, DbUser, DbPass, Msg, AlertMsg, DbxMsg, LogPath: string;
+  Prefix, DbUser, DbPass, Msg, AlertMsg, LogPath: string;
   Lock: TSingleInstanceLock;
   Cfg: TAppConfig;
   State: TAutoState;
@@ -46,9 +45,10 @@ begin
       Exit;
     end;
 
-    if not TFile.Exists(GetConfigFilePath) then
+    if (not TFile.Exists(GetConfigFilePath)) and
+       (not TFile.Exists(TPath.Combine(TPath.Combine(GetDefaultSystemDir, 'BKP'), 'BKPAGENDA.INI'))) then
     begin
-      LogEvent('Erro: Arquivo BKP\BKPAGENDA.INI não encontrado. Configure pelo aplicativo primeiro.', 'ERRO', 'BACKUP_ERRO');
+      LogEvent('Erro: Arquivo HistoricoAutoBKP\BKPAGENDA.INI não encontrado. Configure pelo aplicativo primeiro.', 'ERRO', 'BACKUP_ERRO');
       Exit;
     end;
 
@@ -91,9 +91,6 @@ begin
         // Para corrupção, PerformBackupEx já disparou SendCorruptionAlertEmail
         if (not Corrupted) and Cfg.RemoteEnabled and (Trim(Cfg.RemoteUser) <> '') and (Cfg.RemotePassPlain <> '') then
           SendAlertEmail(Cfg, Prefix, Msg, LogPath, AlertMsg);
-
-        if ((not State.BackupDropboxDesativado) or State.BackupDropboxForcado) and TFile.Exists(LogPath) then
-          UploadToDropbox(LogPath, Prefix, DROPBOX_FOLDER_LOGS, False, DbxMsg);
       end;
     except
       on E: Exception do
